@@ -89,14 +89,6 @@ Type the following command to extract the tar file:
 
 tar -xzvf aetheris-source.tar.gz
 
-Type the following command to download the update for Boost:
-
-wget https://raw.githubusercontent.com/walletbuilders/source-patches/master/scrypt-pos/13.2.0/boost_fix_scrypt_pos_1320.diff
-
-Type the following command to update Boost:
-
-patch -p1 < boost_fix_scrypt_pos_1320.diff
-
 64-bit
 
 Build x86_64-pc-linux-gnu with the following commands:

@@ -67,6 +67,7 @@ struct SignatureData {
 };
 
 /** Produce a script signature using a generic signature creator. */
+bool MatchTimelockPrefix(const CScript& scriptIn, CScript& trailingScriptOut);
 bool ProduceSignature(const BaseSignatureCreator& creator, const CScript& scriptPubKey, SignatureData& sigdata);
 
 /** Produce a script signature for a transaction. */

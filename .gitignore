@@ -183,3 +183,8 @@ src/qt/aetheris-qt.creator
 src/qt/aetheris-qt.creator.user
 src/qt/aetheris-qt.files
 src/qt/aetheris-qt.includes
+
+# Local release output directories
+/win/
+/linux/
+/rasp/

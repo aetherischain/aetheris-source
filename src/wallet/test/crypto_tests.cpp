@@ -235,4 +235,33 @@ BOOST_AUTO_TEST_CASE(decrypt) {
     }
 }
 
+BOOST_AUTO_TEST_CASE(scrypt_kdf) {
+    std::vector<unsigned char> vchSalt = ParseHex("0000deadbeef0000");
+    BOOST_CHECK(vchSalt.size() == WALLET_CRYPTO_SALT_SIZE);
+
+    CCrypter cryptA;
+    BOOST_CHECK(cryptA.SetKeyFromPassphrase("aetheris-scrypt-pass", vchSalt, 10000, 1));
+
+    CCrypter cryptInvalid;
+    BOOST_CHECK(!cryptInvalid.SetKeyFromPassphrase("aetheris-scrypt-pass", vchSalt, 10000, 2));
+
+    uint256 secretHash(GetRandHash());
+    CKeyingMaterial vchPlaintext(secretHash.begin(), secretHash.end());
+    std::vector<unsigned char> vchCiphertext;
+    BOOST_CHECK(cryptA.Encrypt(vchPlaintext, vchCiphertext));
+
+    // Separate CCrypter deriving with identical scrypt params must decrypt identically
+    CCrypter cryptB;
+    BOOST_CHECK(cryptB.SetKeyFromPassphrase("aetheris-scrypt-pass", vchSalt, 10000, 1));
+    CKeyingMaterial vchRecovered;
+    BOOST_CHECK(cryptB.Decrypt(vchCiphertext, vchRecovered));
+    BOOST_CHECK(vchRecovered == vchPlaintext);
+
+    // Wrong passphrase must fail decryption
+    CCrypter cryptWrong;
+    BOOST_CHECK(cryptWrong.SetKeyFromPassphrase("wrong-passphrase", vchSalt, 10000, 1));
+    CKeyingMaterial vchBad;
+    BOOST_CHECK(!cryptWrong.Decrypt(vchCiphertext, vchBad) || vchBad != vchPlaintext);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

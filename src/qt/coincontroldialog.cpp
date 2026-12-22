@@ -17,6 +17,9 @@
 #include "dstencode.h"
 #include "init.h"
 #include "main.h" // For minRelayTxFee
+#include "policy/policy.h"
+#include "txmempool.h"
+#include "utilmoneystr.h"
 #include "wallet/wallet.h"
 
 #include <boost/assign/list_of.hpp> // for 'map_list_of()'
@@ -27,6 +30,7 @@
 #include <QDialogButtonBox>
 #include <QFlags>
 #include <QIcon>
+#include <QMessageBox>
 #include <QSettings>
 #include <QString>
 #include <QTreeWidget>
@@ -124,6 +128,9 @@ CoinControlDialog::CoinControlDialog(const PlatformStyle *platformStyle, QWidget
     // (un)select all
     connect(ui->pushButtonSelectAll, SIGNAL(clicked()), this, SLOT(buttonSelectAllClicked()));
 
+    // consolidate UTXOs
+    connect(ui->pushButtonConsolidate, SIGNAL(clicked()), this, SLOT(buttonConsolidateClicked()));
+
     // change coin control first column label due Qt4 bug.
     // see https://github.com/bitcoin/bitcoin/issues/5716
     ui->treeWidget->headerItem()->setText(COLUMN_CHECKBOX, QString());
@@ -197,6 +204,79 @@ void CoinControlDialog::buttonSelectAllClicked()
     if (state == Qt::Unchecked)
         coinControl->UnSelectAll(); // just to be sure
     CoinControlDialog::updateLabels(model, this);
+}
+
+void CoinControlDialog::buttonConsolidateClicked()
+{
+    if (!model || !model->getOptionsModel())
+        return;
+
+    UTXOConsolidationOptions opts;
+    opts.dryRun = true;
+    opts.includeSelectedOnly = coinControl->HasSelected();
+    // Enforce low-fee window cap: default <= 2x required fee rate per kB unless custom fee overrides
+    CAmount requiredPerKb = CWallet::GetRequiredFee(1000);
+    opts.maxFeeRatePerKb = (payTxFee.GetFeePerK() > requiredPerKb) ? payTxFee.GetFeePerK() : std::max<CAmount>(requiredPerKb * 2, DEFAULT_TRANSACTION_FEE * 2);
+
+    std::vector<UTXOBatchResult> preview;
+    QString errMsg;
+    if (!model->consolidateUTXOs(opts, preview, errMsg, coinControl)) {
+        QMessageBox::warning(this, tr("Consolidate UTXOs"), errMsg);
+        return;
+    }
+
+    int displayUnit = model->getOptionsModel()->getDisplayUnit();
+    CAmount totalIn = 0;
+    CAmount totalFee = 0;
+    unsigned int totalInputs = 0;
+    unsigned int maxBytes = 0;
+    for (size_t i = 0; i < preview.size(); ++i) {
+        totalIn += preview[i].nTotalIn;
+        totalFee += preview[i].nFee;
+        totalInputs += preview[i].nInputs;
+        if (preview[i].nBytes > maxBytes)
+            maxBytes = preview[i].nBytes;
+    }
+
+    QString summary = tr("Consolidation Plan (%1):\n\n"
+                         "Inputs: %2 UTXOs\n"
+                         "Transactions: %3 standard batch(es) (max %4 kB each)\n"
+                         "Total Amount: %5\n"
+                         "Estimated Total Fee: %6\n"
+                         "Net Consolidated Amount: %7\n\n"
+                         "Proceed to sign and broadcast?")
+        .arg(opts.includeSelectedOnly ? tr("selected inputs") : tr("all eligible UTXOs"))
+        .arg(totalInputs)
+        .arg((int)preview.size())
+        .arg(QString::number((double)maxBytes / 1000.0, 'f', 2))
+        .arg(BitcoinUnits::formatWithUnit(displayUnit, totalIn))
+        .arg(BitcoinUnits::formatWithUnit(displayUnit, totalFee))
+        .arg(BitcoinUnits::formatWithUnit(displayUnit, totalIn - totalFee));
+
+    if (QMessageBox::question(this, tr("Confirm UTXO Consolidation"), summary, QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
+
+    WalletModel::UnlockContext ctx(model->requestUnlock());
+    if (!ctx.isValid())
+        return;
+
+    opts.dryRun = false;
+    std::vector<UTXOBatchResult> committed;
+    if (!model->consolidateUTXOs(opts, committed, errMsg, coinControl)) {
+        QMessageBox::critical(this, tr("Consolidate UTXOs Failed"), errMsg);
+        return;
+    }
+
+    QStringList txIds;
+    for (size_t i = 0; i < committed.size(); ++i)
+        txIds.append(QString::fromStdString(committed[i].txid.GetHex()));
+
+    coinControl->UnSelectAll();
+    updateView();
+    CoinControlDialog::updateLabels(model, this);
+
+    QMessageBox::information(this, tr("UTXOs Consolidated"),
+        tr("Created %1 consolidation transaction(s):\n%2").arg(txIds.size()).arg(txIds.join("\n")));
 }
 
 // context menu
@@ -496,9 +576,11 @@ void CoinControlDialog::updateLabels(WalletModel *model, QDialog* dialog)
                 nBytes -= 34;
 
         // Fee
-        nPayFee = GetMinFee(nBytes, GetAdjustedTime());
-        if (nPayFee > 0 && coinControl->nMinimumTotalFee > nPayFee)
+        nPayFee = CWallet::GetMinimumFee(nBytes, nTxConfirmTarget, mempool);
+        if (coinControl && nPayFee > 0 && coinControl->nMinimumTotalFee > nPayFee)
             nPayFee = coinControl->nMinimumTotalFee;
+        if (coinControl && coinControl->fOverrideFeeRate && coinControl->nFeeRate.GetFee(nBytes) > nPayFee)
+            nPayFee = coinControl->nFeeRate.GetFee(nBytes);
 
         if (nPayAmount > 0)
         {
@@ -569,6 +651,18 @@ void CoinControlDialog::updateLabels(WalletModel *model, QDialog* dialog)
 
     // turn label red when dust
     l7->setStyleSheet((fDust) ? "color:red;" : "");
+
+    // highlight bytes label when approaching/exceeding standard mempool limit
+    if (nBytes >= MAX_STANDARD_TX_SIZE) {
+        l5->setStyleSheet("color:red;font-weight:bold;");
+        l5->setToolTip(tr("Exceeds 100 kB standard mempool limit. Use Consolidate UTXOs or sendbatch."));
+    } else if (CWallet::IsNearStandardSizeLimit(nBytes)) {
+        l5->setStyleSheet("color:#cc6600;font-weight:bold;");
+        l5->setToolTip(tr("Approaching 100 kB standard mempool limit. Consider consolidating UTXOs."));
+    } else {
+        l5->setStyleSheet("");
+        l5->setToolTip("");
+    }
 
     // tool tips
     QString toolTipDust = tr("This label turns red if any recipient receives an amount smaller than the current dust threshold.");

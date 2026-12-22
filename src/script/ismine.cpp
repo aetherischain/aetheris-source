@@ -40,6 +40,9 @@ isminetype IsMine(const CKeyStore &keystore, const CScript& scriptPubKey)
     vector<valtype> vSolutions;
     txnouttype whichType;
     if (!Solver(scriptPubKey, whichType, vSolutions)) {
+        CScript trailingScript;
+        if (MatchTimelockPrefix(scriptPubKey, trailingScript))
+            return IsMine(keystore, trailingScript);
         if (keystore.HaveWatchOnly(scriptPubKey))
             return ISMINE_WATCH_UNSOLVABLE;
         return ISMINE_NO;

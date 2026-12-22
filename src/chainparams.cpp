@@ -116,6 +116,9 @@ public:
         consensus.nLastPOWBlock = 7000000;
         consensus.nStakeTimestampMask = 0xf; // 15
         consensus.nCoinbaseMaturity = 10;
+        consensus.nV4ForkHeight = std::numeric_limits<int>::max(); // Scheduled only via coordinated release
+        consensus.nV4CoinbaseMaturity = 30;
+        consensus.nV4ForkId = 0x414554;
 
         // The best chain should have at least this much work.
         consensus.nMinimumChainWork = uint256S("0x0000000000000000000000000000000000000000000000000000000000100001");
@@ -158,8 +161,8 @@ public:
         assert(consensus.hashGenesisBlock == uint256S("0x00000383d4720dfe966fd577db378c221703e7c7b9d3d7826e2f018365ccb72c"));
         assert(genesis.hashMerkleRoot == uint256S("0xcba737fd29f1894bcfa3a76381b4c21b3542b899d0dab34b7b4ac4cfecd96eeb"));
 
-        vSeeds.push_back(CDNSSeedData("walletbuilders.com", "node3.walletbuilders.com"));
         vSeeds.push_back(CDNSSeedData("go.ro", "mining-p2pool.go.ro"));
+        vSeeds.push_back(CDNSSeedData("aetherischain.go.ro", "aetherischain.go.ro"));
 
         base58Prefixes[PUBKEY_ADDRESS] = std::vector<unsigned char>(1,23);
         base58Prefixes[SCRIPT_ADDRESS] = std::vector<unsigned char>(1,24);
@@ -178,11 +181,15 @@ public:
 
         checkpointData = (CCheckpointData) {
                     boost::assign::map_list_of
-                    (0, uint256S("0x00000383d4720dfe966fd577db378c221703e7c7b9d3d7826e2f018365ccb72c")),
-                    1765977484, // * UNIX timestamp of last checkpoint block
-                    0,    // * total number of transactions between genesis and last checkpoint
-                                //   (the tx=... number in the SetBestChain debug.log lines)
-                    0      // * estimated number of transactions per day after checkpoint
+                    (    0, uint256S("0x00000383d4720dfe966fd577db378c221703e7c7b9d3d7826e2f018365ccb72c"))
+                    (10000, uint256S("0x52527707a04f75e9a93ad51d42f1abda495c8911eb58765c4782f899e69b8ee0"))
+                    (30000, uint256S("0x23f63128483ba9230ef9ecc05c78a98a57e32bab45d76520eb88c5fd02cbcddc"))
+                    (50000, uint256S("0xf5bba54eae79794dfebcab85383587a36dde336871577dce7780f23ee23167e0"))
+                    (75000, uint256S("0x8962b3cda5a80e3e4122825f9848086f60711223864e3a999c49d0067a1e21cb"))
+                    (79000, uint256S("0x04d308bd5de52d8c010155a16c47b3a9b49ec9889a47dbba36ccf42edeeeffec")),
+                    1797402192, // * UNIX timestamp of last checkpoint block (block 79000)
+                    100000,     // * total number of transactions between genesis and last checkpoint
+                    350         // * estimated number of transactions per day after checkpoint
         };
 
         // A vector of p2sh addresses
@@ -226,6 +233,9 @@ public:
         consensus.nLastPOWBlock = 0x7fffffff;
         consensus.nStakeTimestampMask = 0xf;
         consensus.nCoinbaseMaturity = 10;
+        consensus.nV4ForkHeight = std::numeric_limits<int>::max();
+        consensus.nV4CoinbaseMaturity = 30;
+        consensus.nV4ForkId = 0x414554;
 
         pchMessageStart[0] = 0xb2;
         pchMessageStart[1] = 0x72;
@@ -335,6 +345,9 @@ public:
         consensus.nLastPOWBlock = 1000;
         consensus.nStakeTimestampMask = 0xf;
         consensus.nCoinbaseMaturity = 10;
+        consensus.nV4ForkHeight = std::numeric_limits<int>::max();
+        consensus.nV4CoinbaseMaturity = 30;
+        consensus.nV4ForkId = 0x414554;
 
         pchMessageStart[0] = 0x63;
         pchMessageStart[1] = 0xea;

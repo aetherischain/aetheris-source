@@ -772,6 +772,18 @@ UniValue submitblock(const UniValue& params, bool fHelp)
             // Otherwise, we might only have the header - process the block before returning
             fBlockPresent = true;
         }
+        if (!fBlockPresent) {
+            BlockMap::iterator miPrev = mapBlockIndex.find(block.hashPrevBlock);
+            if (miPrev != mapBlockIndex.end() && miPrev->second) {
+                CBlockIndex* pindexPrev = miPrev->second;
+                unsigned int nExpectedBits = GetNextTargetRequired(pindexPrev, &block, Params().GetConsensus(), block.IsProofOfStake());
+                if (block.nBits != nExpectedBits) {
+                    LogPrintf("submitblock WARNING: difficulty bits mismatch vs prev=%s (height=%d, pos=%d): got=0x%08x expected=0x%08x\n",
+                              block.hashPrevBlock.ToString(), pindexPrev->nHeight + 1, block.IsProofOfStake(), block.nBits, nExpectedBits);
+                    return strprintf("bad-diffbits (got=0x%08x expected=0x%08x)", block.nBits, nExpectedBits);
+                }
+            }
+        }
     }
 
     CValidationState state;

@@ -63,6 +63,8 @@ static const CAmount HIGH_TX_FEE_PER_KB = 0.1 * COIN;
 static const CAmount HIGH_MAX_TX_FEE = 100 * HIGH_TX_FEE_PER_KB;
 /** Default for -maxorphantx, maximum number of orphan transactions kept in memory */
 static const unsigned int DEFAULT_MAX_ORPHAN_TRANSACTIONS = 100;
+/** Default for -maxtxinvpermin, maximum TX inv/tx messages per minute per non-whitelisted peer */
+static const unsigned int DEFAULT_MAX_TX_INV_PER_MIN = 300;
 /** Expiration time for orphan transactions in seconds */
 static const int64_t ORPHAN_TX_EXPIRE_TIME = 20 * 60;
 /** Minimum time between orphan transactions expire time checks in seconds */
@@ -510,6 +512,8 @@ bool InvalidateBlock(CValidationState& state, const CChainParams& chainparams, C
 
 /** Remove invalidity status from a block and its descendants. */
 bool ResetBlockFailureFlags(CBlockIndex *pindex);
+/** Return current number of orphan transactions tracked in memory. */
+unsigned int GetOrphanTxCount();
 
 /** The currently-connected chain of blocks (protected by cs_main). */
 extern CChain chainActive;

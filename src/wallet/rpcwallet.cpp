@@ -8,14 +8,18 @@
 
 #include "amount.h"
 #include "chain.h"
+#include "coincontrol.h"
 #include "core_io.h"
 #include "dstencode.h"
 #include "init.h"
 #include "main.h"
 #include "net.h"
+#include "policy/policy.h"
 #include "pos.h"
 #include "rpc/server.h"
+#include "script/sign.h"
 #include "timedata.h"
+#include "txmempool.h"
 #include "util.h"
 #include "utilmoneystr.h"
 #include "wallet.h"
@@ -2916,6 +2920,281 @@ UniValue burnwallet(const UniValue& params, bool fHelp)
 }
 */
 
+static UniValue BatchResultsToUniValue(const std::vector<UTXOBatchResult>& batches, bool dryRun)
+{
+    UniValue arr(UniValue::VARR);
+    CAmount totalIn = 0;
+    CAmount totalFee = 0;
+    CAmount totalNet = 0;
+    unsigned int totalInputs = 0;
+    BOOST_FOREACH(const UTXOBatchResult& b, batches) {
+        UniValue item(UniValue::VOBJ);
+        if (!dryRun)
+            item.push_back(Pair("txid", b.txid.GetHex()));
+        item.push_back(Pair("inputs", (int)b.nInputs));
+        item.push_back(Pair("bytes", (int)b.nBytes));
+        item.push_back(Pair("total_in", ValueFromAmount(b.nTotalIn)));
+        item.push_back(Pair("fee", ValueFromAmount(b.nFee)));
+        item.push_back(Pair("net_out", ValueFromAmount(b.nNetOut)));
+        arr.push_back(item);
+        totalIn += b.nTotalIn;
+        totalFee += b.nFee;
+        totalNet += b.nNetOut;
+        totalInputs += b.nInputs;
+    }
+    UniValue ret(UniValue::VOBJ);
+    ret.push_back(Pair("dry_run", dryRun));
+    ret.push_back(Pair("batch_count", (int)batches.size()));
+    ret.push_back(Pair("total_inputs", (int)totalInputs));
+    ret.push_back(Pair("total_in", ValueFromAmount(totalIn)));
+    ret.push_back(Pair("total_fee", ValueFromAmount(totalFee)));
+    ret.push_back(Pair("total_net", ValueFromAmount(totalNet)));
+    ret.push_back(Pair("batches", arr));
+    return ret;
+}
+
+UniValue consolidateutxos(const UniValue& params, bool fHelp)
+{
+    if (!EnsureWalletIsAvailable(fHelp))
+        return NullUniValue;
+
+    if (fHelp || params.size() > 6)
+        throw runtime_error(
+            "consolidateutxos ( max_input_value minconf max_feerate_per_kb \"target_address\" dry_run max_inputs_per_tx )\n"
+            "\nConsolidates fragmented spendable UTXOs into one or more standard-sized transactions during low-fee windows.\n"
+            "\nArguments:\n"
+            "1. max_input_value     (numeric, optional, default=0) Only consolidate inputs <= this amount (0 = all spendable)\n"
+            "2. minconf             (numeric, optional, default=1) Minimum confirmations required\n"
+            "3. max_feerate_per_kb  (numeric, optional, default=0) Maximum fee rate per kB allowed before skipping (0 = no cap)\n"
+            "4. \"target_address\"    (string, optional) Destination address (default: new address from wallet)\n"
+            "5. dry_run             (boolean, optional, default=false) Simulate and return batch stats without sending\n"
+            "6. max_inputs_per_tx   (numeric, optional, default=450) Cap inputs per consolidation transaction\n"
+        );
+
+    UTXOConsolidationOptions opts;
+    if (params.size() > 0 && !params[0].isNull())
+        opts.maxInputValue = AmountFromValue(params[0]);
+    if (params.size() > 1 && !params[1].isNull())
+        opts.minConfirmations = std::max(1, params[1].get_int());
+    if (params.size() > 2 && !params[2].isNull())
+        opts.maxFeeRatePerKb = AmountFromValue(params[2]);
+    if (params.size() > 3 && !params[3].isNull())
+        opts.strTargetAddr = params[3].get_str();
+    if (params.size() > 4 && !params[4].isNull())
+        opts.dryRun = params[4].get_bool();
+    if (params.size() > 5 && !params[5].isNull())
+        opts.maxInputsPerTx = params[5].get_int();
+
+    if (!opts.dryRun)
+        EnsureWalletIsUnlocked();
+
+    std::vector<UTXOBatchResult> batches;
+    std::string strErr;
+    if (!pwalletMain->ConsolidateUTXOs(opts, batches, strErr))
+        throw JSONRPCError(RPC_WALLET_ERROR, strErr);
+
+    return BatchResultsToUniValue(batches, opts.dryRun);
+}
+
+UniValue sendbatch(const UniValue& params, bool fHelp)
+{
+    if (!EnsureWalletIsAvailable(fHelp))
+        return NullUniValue;
+
+    if (fHelp || params.size() < 2 || params.size() > 6)
+        throw runtime_error(
+            "sendbatch \"aetherisaddress\" amount ( max_chunk_amount max_batch_bytes subtractfeefromamount dry_run )\n"
+            "\nSend a payment split safely across standard-sized transactions when UTXOs are fragmented or tranche caps apply.\n"
+            "\nArguments:\n"
+            "1. \"aetherisaddress\"      (string, required) Destination Aetheris address\n"
+            "2. amount                   (numeric or string, required) Total amount in " + CURRENCY_UNIT + "\n"
+            "3. max_chunk_amount         (numeric, optional, default=0) Optional maximum amount per tranche (0 = auto by size)\n"
+            "4. max_batch_bytes          (numeric, optional, default=85000) Max serialized bytes per batch tx (< 100000)\n"
+            "5. subtractfeefromamount    (boolean, optional, default=false) Deduct fees from amount sent\n"
+            "6. dry_run                  (boolean, optional, default=false) Preview batch plan without committing\n"
+        );
+
+    CTxDestination dest = DecodeDestination(params[0].get_str());
+    if (!IsValidDestination(dest))
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid Aetheris address");
+
+    CAmount nAmount = AmountFromValue(params[1]);
+    CAmount nMaxChunk = (params.size() > 2 && !params[2].isNull()) ? AmountFromValue(params[2]) : 0;
+    unsigned int maxBytes = (params.size() > 3 && !params[3].isNull()) ? (unsigned int)params[3].get_int() : DEFAULT_CONSOLIDATE_MAX_BYTES;
+    bool fSubFee = (params.size() > 4 && !params[4].isNull()) ? params[4].get_bool() : false;
+    bool fDryRun = (params.size() > 5 && !params[5].isNull()) ? params[5].get_bool() : false;
+
+    if (!fDryRun)
+        EnsureWalletIsUnlocked();
+
+    std::vector<UTXOBatchResult> batches;
+    std::string strErr;
+    if (!pwalletMain->SendBatchToAddress(dest, nAmount, fSubFee, maxBytes, nMaxChunk, fDryRun, batches, strErr))
+        throw JSONRPCError(RPC_WALLET_ERROR, strErr);
+
+    return BatchResultsToUniValue(batches, fDryRun);
+}
+
+UniValue estimatefeeandsize(const UniValue& params, bool fHelp)
+{
+    if (!EnsureWalletIsAvailable(fHelp))
+        return NullUniValue;
+
+    if (fHelp || params.size() < 2 || params.size() > 3)
+        throw runtime_error(
+            "estimatefeeandsize \"aetherisaddress\" amount ( subtractfeefromamount )\n"
+            "\nEstimate required dynamic fee, input count, serialized size, and standard mempool limit status without signing or sending.\n"
+        );
+
+    LOCK2(cs_main, pwalletMain->cs_wallet);
+
+    CTxDestination dest = DecodeDestination(params[0].get_str());
+    if (!IsValidDestination(dest))
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid Aetheris address");
+    CAmount nAmount = AmountFromValue(params[1]);
+    bool fSubFee = (params.size() > 2 && !params[2].isNull()) ? params[2].get_bool() : false;
+
+    std::vector<CRecipient> vecSend;
+    CRecipient rcp = {GetScriptForDestination(dest), nAmount, fSubFee};
+    vecSend.push_back(rcp);
+
+    CWalletTx wtx;
+    CReserveKey reserveKey(pwalletMain);
+    CAmount nFee = 0;
+    int nChangePos = -1;
+    std::string strErr;
+    bool ok = pwalletMain->CreateTransaction(vecSend, wtx, reserveKey, nFee, nChangePos, strErr, NULL, false);
+
+    UniValue ret(UniValue::VOBJ);
+    if (!ok) {
+        bool tooLarge = (strErr == _("Transaction too large") || strErr == _("Transaction too large for fee policy"));
+        ret.push_back(Pair("ok", false));
+        ret.push_back(Pair("error", strErr));
+        ret.push_back(Pair("exceeds_standard_limit", tooLarge));
+        ret.push_back(Pair("needs_batching", tooLarge));
+        ret.push_back(Pair("max_standard_tx_size", (int)MAX_STANDARD_TX_SIZE));
+        return ret;
+    }
+
+    CMutableTransaction txCopy(wtx);
+    for (size_t i = 0; i < txCopy.vin.size(); ++i) {
+        const COutPoint& prev = txCopy.vin[i].prevout;
+        const CWalletTx* prevWtx = pwalletMain->GetWalletTx(prev.hash);
+        if (prevWtx && prev.n < prevWtx->vout.size()) {
+            SignatureData sigdata;
+            if (ProduceSignature(DummySignatureCreator(pwalletMain), prevWtx->vout[prev.n].scriptPubKey, sigdata))
+                UpdateTransaction(txCopy, i, sigdata);
+        }
+    }
+    unsigned int nBytes = ::GetSerializeSize(CTransaction(txCopy), SER_NETWORK, PROTOCOL_VERSION);
+
+    ret.push_back(Pair("ok", true));
+    ret.push_back(Pair("inputs", (int)wtx.vin.size()));
+    ret.push_back(Pair("bytes", (int)nBytes));
+    ret.push_back(Pair("fee", ValueFromAmount(nFee)));
+    ret.push_back(Pair("feerate_per_kb", ValueFromAmount(nBytes ? (nFee * 1000 / nBytes) : 0)));
+    ret.push_back(Pair("max_standard_tx_size", (int)MAX_STANDARD_TX_SIZE));
+    ret.push_back(Pair("near_mempool_limit", CWallet::IsNearStandardSizeLimit(nBytes)));
+    ret.push_back(Pair("exceeds_standard_limit", nBytes >= MAX_STANDARD_TX_SIZE));
+    ret.push_back(Pair("needs_batching", nBytes >= DEFAULT_CONSOLIDATE_MAX_BYTES));
+    ret.push_back(Pair("large_amount_warning", nAmount >= CWallet::GetLargeTxThreshold()));
+    return ret;
+}
+
+UniValue rebroadcasttx(const UniValue& params, bool fHelp)
+{
+    if (!EnsureWalletIsAvailable(fHelp))
+        return NullUniValue;
+
+    if (fHelp || params.size() != 1)
+        throw runtime_error(
+            "rebroadcasttx \"txid\"\n"
+            "\nRe-submits an unconfirmed wallet transaction into local mempool and relays INV to all connected peers.\n"
+        );
+
+    uint256 hash = ParseHashV(params[0], "txid");
+    std::string strErr;
+    int nPeers = pwalletMain->RebroadcastTransaction(hash, strErr);
+    if (nPeers < 0)
+        throw JSONRPCError(RPC_WALLET_ERROR, strErr);
+
+    UniValue ret(UniValue::VOBJ);
+    ret.push_back(Pair("txid", hash.GetHex()));
+    ret.push_back(Pair("peers_notified", nPeers));
+    return ret;
+}
+
+UniValue safeabandontransaction(const UniValue& params, bool fHelp)
+{
+    if (!EnsureWalletIsAvailable(fHelp))
+        return NullUniValue;
+
+    if (fHelp || params.size() != 1)
+        throw runtime_error(
+            "safeabandontransaction \"txid\"\n"
+            "\nAbandons an unconfirmed wallet transaction only after verifying it is absent from both blocks and mempool.\n"
+        );
+
+    uint256 hash = ParseHashV(params[0], "txid");
+    std::string strErr;
+    if (!pwalletMain->SafeAbandonTransaction(hash, strErr))
+        throw JSONRPCError(RPC_WALLET_ERROR, strErr);
+
+    return NullUniValue;
+}
+
+UniValue createtimelockaddress(const UniValue& params, bool fHelp)
+{
+    if (!EnsureWalletIsAvailable(fHelp))
+        return NullUniValue;
+
+    if (fHelp || params.size() < 2 || params.size() > 3)
+        throw runtime_error(
+            "createtimelockaddress \"aetherisaddress\" locktime ( addtowallet )\n"
+            "\nCreates a P2SH OP_CHECKLOCKTIMEVERIFY treasury/escrow address locked until a block height or UNIX timestamp.\n"
+            "\nArguments:\n"
+            "1. \"aetherisaddress\"  (string, required) Existing P2PKH recipient address\n"
+            "2. locktime           (numeric, required) Block height (< 500000000) or UNIX timestamp (>= 500000000)\n"
+            "3. addtowallet        (boolean, optional, default=true) Register redeemScript in local wallet keystore\n"
+        );
+
+    CTxDestination dest = DecodeDestination(params[0].get_str());
+    const CKeyID* keyID = boost::get<CKeyID>(&dest);
+    if (!IsValidDestination(dest) || !keyID)
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Requires a valid P2PKH Aetheris address");
+
+    int64_t nLockTime = params[1].get_int64();
+    if (nLockTime <= 0)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "locktime must be positive");
+
+    bool fAddToWallet = (params.size() > 2 && !params[2].isNull()) ? params[2].get_bool() : true;
+
+    CScript redeemScript = CScript()
+        << CScriptNum(nLockTime)
+        << OP_CHECKLOCKTIMEVERIFY
+        << OP_DROP
+        << OP_DUP
+        << OP_HASH160
+        << ToByteVector(*keyID)
+        << OP_EQUALVERIFY
+        << OP_CHECKSIG;
+
+    CScriptID scriptID(redeemScript);
+    if (fAddToWallet) {
+        LOCK(pwalletMain->cs_wallet);
+        if (!pwalletMain->AddCScript(redeemScript))
+            throw JSONRPCError(RPC_WALLET_ERROR, "Failed to store timelock redeemScript in wallet");
+        pwalletMain->SetAddressBook(scriptID, strprintf("timelock-%lld", (long long)nLockTime), "receive");
+    }
+
+    UniValue ret(UniValue::VOBJ);
+    ret.push_back(Pair("address", EncodeDestination(scriptID)));
+    ret.push_back(Pair("redeemScript", HexStr(redeemScript.begin(), redeemScript.end())));
+    ret.push_back(Pair("locktime", nLockTime));
+    ret.push_back(Pair("locktype", nLockTime < LOCKTIME_THRESHOLD ? "blockheight" : "timestamp"));
+    return ret;
+}
+
 extern UniValue abortrescan(const UniValue& params, bool fHelp); // in rpcdump.cpp
 extern UniValue dumpprivkey(const UniValue& params, bool fHelp); // in rpcdump.cpp
 extern UniValue importprivkey(const UniValue& params, bool fHelp);
@@ -2978,6 +3257,12 @@ static const CRPCCommand commands[] =
     { "wallet",             "walletpassphrase",         &walletpassphrase,         true  },
     { "wallet",             "removeprunedfunds",        &removeprunedfunds,        true  },
     { "wallet",             "burn",                     &burn,                     false },
+    { "wallet",             "consolidateutxos",         &consolidateutxos,         false },
+    { "wallet",             "sendbatch",                &sendbatch,                false },
+    { "wallet",             "estimatefeeandsize",       &estimatefeeandsize,       false },
+    { "wallet",             "rebroadcasttx",            &rebroadcasttx,            true  },
+    { "wallet",             "safeabandontransaction",   &safeabandontransaction,   false },
+    { "wallet",             "createtimelockaddress",    &createtimelockaddress,    true  },
     // ToDo: fix burnwallet
     // { "wallet",             "burnwallet",               &burnwallet,               false },
 };

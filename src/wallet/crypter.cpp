@@ -5,11 +5,13 @@
 #include "crypter.h"
 
 #include "crypto/aes.h"
+#include "crypto/scrypt.h"
 #include "crypto/sha512.h"
 #include "script/script.h"
 #include "script/standard.h"
 #include "util.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 #include <boost/foreach.hpp>
@@ -41,6 +43,37 @@ int CCrypter::BytesToKeySHA512AES(const std::vector<unsigned char>& chSalt, cons
     return WALLET_CRYPTO_KEY_SIZE;
 }
 
+int CCrypter::BytesToKeyScrypt(const std::vector<unsigned char>& chSalt, const SecureString& strKeyData, unsigned int count, unsigned char *key, unsigned char *iv) const
+{
+    if (!count || !key || !iv)
+        return 0;
+
+    unsigned char seed80[80];
+    unsigned char scryptOut[32];
+    unsigned char derived[WALLET_CRYPTO_KEY_SIZE + WALLET_CRYPTO_IV_SIZE];
+
+    const uint8_t* saltPtr = chSalt.empty() ? (const uint8_t*)"" : &chSalt[0];
+    PBKDF2_SHA256((const uint8_t*)strKeyData.c_str(), strKeyData.size(), saltPtr, chSalt.size(), std::max<unsigned int>(count, 10000), seed80, sizeof(seed80));
+
+    // Apply memory-hard scrypt_1024_1_1_256 mixing across derived state
+    unsigned int scryptMixPasses = std::max<unsigned int>(1, std::min<unsigned int>(64, count / 10000));
+    for (unsigned int p = 0; p < scryptMixPasses; ++p) {
+        scrypt_1024_1_1_256((const char*)seed80, (char*)scryptOut);
+        for (size_t k = 0; k < sizeof(scryptOut); ++k) {
+            seed80[k] ^= scryptOut[k];
+        }
+    }
+
+    PBKDF2_SHA256(seed80, sizeof(seed80), saltPtr, chSalt.size(), 1000, derived, sizeof(derived));
+    memcpy(key, derived, WALLET_CRYPTO_KEY_SIZE);
+    memcpy(iv, derived + WALLET_CRYPTO_KEY_SIZE, WALLET_CRYPTO_IV_SIZE);
+
+    memory_cleanse(seed80, sizeof(seed80));
+    memory_cleanse(scryptOut, sizeof(scryptOut));
+    memory_cleanse(derived, sizeof(derived));
+    return WALLET_CRYPTO_KEY_SIZE;
+}
+
 bool CCrypter::SetKeyFromPassphrase(const SecureString& strKeyData, const std::vector<unsigned char>& chSalt, const unsigned int nRounds, const unsigned int nDerivationMethod)
 {
     if (nRounds < 1 || chSalt.size() != WALLET_CRYPTO_SALT_SIZE)
@@ -49,11 +82,12 @@ bool CCrypter::SetKeyFromPassphrase(const SecureString& strKeyData, const std::v
     int i = 0;
     if (nDerivationMethod == 0)
         i = BytesToKeySHA512AES(chSalt, strKeyData, nRounds, chKey, chIV);
+    else if (nDerivationMethod == 1)
+        i = BytesToKeyScrypt(chSalt, strKeyData, nRounds, chKey, chIV);
 
     if (i != (int)WALLET_CRYPTO_KEY_SIZE)
     {
-        memory_cleanse(chKey, sizeof(chKey));
-        memory_cleanse(chIV, sizeof(chIV));
+        CleanKey();
         return false;
     }
 

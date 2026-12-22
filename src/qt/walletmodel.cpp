@@ -310,6 +310,10 @@ WalletModel::SendCoinsReturn WalletModel::prepareTransaction(WalletModelTransact
             {
                 return SendCoinsReturn(AmountWithFeeExceedsBalance);
             }
+            if (strFailReason == _("Transaction too large") || strFailReason == _("Transaction too large for fee policy"))
+            {
+                return SendCoinsReturn(TransactionTooLarge);
+            }
             Q_EMIT message(tr("Send Coins"), QString::fromStdString(strFailReason),
                          CClientUIInterface::MSG_ERROR);
             return TransactionCreationFailed;
@@ -717,6 +721,53 @@ bool WalletModel::abandonTransaction(uint256 hash) const
 {
     LOCK2(cs_main, wallet->cs_wallet);
     return wallet->AbandonTransaction(hash);
+}
+
+bool WalletModel::safeAbandonTransaction(uint256 hash, QString& errOut) const
+{
+    std::string strErr;
+    bool ok = wallet->SafeAbandonTransaction(hash, strErr);
+    if (!ok)
+        errOut = QString::fromStdString(strErr);
+    return ok;
+}
+
+int WalletModel::rebroadcastTransaction(uint256 hash, QString& errOut) const
+{
+    std::string strErr;
+    int nPeers = wallet->RebroadcastTransaction(hash, strErr);
+    if (nPeers < 0)
+        errOut = QString::fromStdString(strErr);
+    return nPeers;
+}
+
+bool WalletModel::consolidateUTXOs(const UTXOConsolidationOptions& opts, std::vector<UTXOBatchResult>& batchesRet, QString& errOut, const CCoinControl* coinControl)
+{
+    std::string strErr;
+    bool ok = wallet->ConsolidateUTXOs(opts, batchesRet, strErr, coinControl);
+    if (!ok)
+        errOut = QString::fromStdString(strErr);
+    return ok;
+}
+
+bool WalletModel::sendBatchToAddress(const QString& address, CAmount amount, bool subtractFee, bool dryRun, std::vector<UTXOBatchResult>& batchesRet, QString& errOut, const CCoinControl* coinControl)
+{
+    CTxDestination dest = DecodeDestination(address.toStdString());
+    std::string strErr;
+    bool ok = wallet->SendBatchToAddress(dest, amount, subtractFee, DEFAULT_CONSOLIDATE_MAX_BYTES, 0, dryRun, batchesRet, strErr, coinControl);
+    if (!ok)
+        errOut = QString::fromStdString(strErr);
+    return ok;
+}
+
+bool WalletModel::isNearStandardSizeLimit(unsigned int nBytes) const
+{
+    return CWallet::IsNearStandardSizeLimit(nBytes);
+}
+
+CAmount WalletModel::getLargeTxThreshold() const
+{
+    return CWallet::GetLargeTxThreshold();
 }
 
 bool WalletModel::hdEnabled() const

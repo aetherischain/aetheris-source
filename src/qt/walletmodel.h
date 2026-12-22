@@ -29,6 +29,8 @@ class COutput;
 class CPubKey;
 class CWallet;
 class uint256;
+struct UTXOConsolidationOptions;
+struct UTXOBatchResult;
 
 QT_BEGIN_NAMESPACE
 class QTimer;
@@ -113,6 +115,7 @@ public:
         AmountWithFeeExceedsBalance,
         DuplicateAddress,
         TransactionCreationFailed, // Error returned when wallet is still locked
+        TransactionTooLarge,
         TransactionCommitFailed,
         AbsurdFee,
         PaymentRequestExpired
@@ -207,6 +210,12 @@ public:
 
     bool transactionCanBeAbandoned(uint256 hash) const;
     bool abandonTransaction(uint256 hash) const;
+    bool safeAbandonTransaction(uint256 hash, QString& errOut) const;
+    int rebroadcastTransaction(uint256 hash, QString& errOut) const;
+    bool consolidateUTXOs(const UTXOConsolidationOptions& opts, std::vector<UTXOBatchResult>& batchesRet, QString& errOut, const CCoinControl* coinControl = NULL);
+    bool sendBatchToAddress(const QString& address, CAmount amount, bool subtractFee, bool dryRun, std::vector<UTXOBatchResult>& batchesRet, QString& errOut, const CCoinControl* coinControl = NULL);
+    bool isNearStandardSizeLimit(unsigned int nBytes) const;
+    CAmount getLargeTxThreshold() const;
 
 private:
     CWallet *wallet;

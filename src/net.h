@@ -370,6 +370,14 @@ public:
     std::atomic<int64_t> nLastBlockTime;
     std::atomic<int64_t> nLastTXTime;
 
+    // Per-peer TX INV/TX flood protection window counters
+    CCriticalSection cs_txRelayRate;
+    int64_t nTxInvWindowStart;
+    unsigned int nTxInvCount;
+    int64_t nTxMsgWindowStart;
+    unsigned int nTxMsgCount;
+    bool AllowTxRelayRate(int64_t nNow, unsigned int nCount, int64_t nMaxPerMin, bool fIsInv);
+
     // Ping time measurement:
     // The pong reply we're expecting, or 0 if no pong expected.
     uint64_t nPingNonceSent;
@@ -491,6 +499,12 @@ public:
         } else if (inv.type == MSG_BLOCK) {
             vInventoryBlockToSend.push_back(inv.hash);
         }
+    }
+
+    void ForcePushTxInventory(const uint256& hash)
+    {
+        LOCK(cs_inventory);
+        setInventoryTxToSend.insert(hash);
     }
 
     void PushBlockHash(const uint256 &hash)

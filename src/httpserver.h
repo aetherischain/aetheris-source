@@ -12,6 +12,8 @@
 static const int DEFAULT_HTTP_THREADS=4;
 static const int DEFAULT_HTTP_WORKQUEUE=16;
 static const int DEFAULT_HTTP_SERVER_TIMEOUT=30;
+static const int DEFAULT_HTTP_RATELIMIT=60;
+static const int DEFAULT_HTTP_RATELIMIT_BURST=120;
 
 struct evhttp_request;
 struct event_base;

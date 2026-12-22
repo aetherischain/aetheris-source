@@ -2408,6 +2408,10 @@ CNode::CNode(SOCKET hSocketIn, const CAddress& addrIn, const std::string& addrNa
     timeLastMempoolReq = 0;
     nLastBlockTime = 0;
     nLastTXTime = 0;
+    nTxInvWindowStart = 0;
+    nTxInvCount = 0;
+    nTxMsgWindowStart = 0;
+    nTxMsgCount = 0;
     nPingNonceSent = 0;
     nPingUsecStart = 0;
     nPingUsecTime = 0;
@@ -2436,6 +2440,27 @@ CNode::CNode(SOCKET hSocketIn, const CAddress& addrIn, const std::string& addrNa
         PushVersion();
 
     GetNodeSignals().InitializeNode(GetId(), this);
+}
+
+bool CNode::AllowTxRelayRate(int64_t nNow, unsigned int nCount, int64_t nMaxPerMin, bool fIsInv)
+{
+    if (nMaxPerMin <= 0 || fWhitelisted || nCount == 0)
+        return true;
+
+    LOCK(cs_txRelayRate);
+    int64_t& windowStart = fIsInv ? nTxInvWindowStart : nTxMsgWindowStart;
+    unsigned int& count = fIsInv ? nTxInvCount : nTxMsgCount;
+
+    if (windowStart == 0 || nNow - windowStart >= 60) {
+        windowStart = nNow;
+        count = 0;
+    }
+
+    if (static_cast<int64_t>(count) + static_cast<int64_t>(nCount) > nMaxPerMin)
+        return false;
+
+    count += nCount;
+    return true;
 }
 
 CNode::~CNode()

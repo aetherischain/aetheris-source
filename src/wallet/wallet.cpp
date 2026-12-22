@@ -324,14 +324,17 @@ bool CWallet::ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase,
             {
                 int64_t nStartTime = GetTimeMillis();
                 crypter.SetKeyFromPassphrase(strNewWalletPassphrase, pMasterKey.second.vchSalt, pMasterKey.second.nDeriveIterations, pMasterKey.second.nDerivationMethod);
-                pMasterKey.second.nDeriveIterations = pMasterKey.second.nDeriveIterations * (100 / ((double)(GetTimeMillis() - nStartTime)));
+                int64_t elapsed1 = std::max<int64_t>(1, GetTimeMillis() - nStartTime);
+                pMasterKey.second.nDeriveIterations = pMasterKey.second.nDeriveIterations * (100.0 / (double)elapsed1);
 
                 nStartTime = GetTimeMillis();
                 crypter.SetKeyFromPassphrase(strNewWalletPassphrase, pMasterKey.second.vchSalt, pMasterKey.second.nDeriveIterations, pMasterKey.second.nDerivationMethod);
-                pMasterKey.second.nDeriveIterations = (pMasterKey.second.nDeriveIterations + pMasterKey.second.nDeriveIterations * 100 / ((double)(GetTimeMillis() - nStartTime))) / 2;
+                int64_t elapsed2 = std::max<int64_t>(1, GetTimeMillis() - nStartTime);
+                pMasterKey.second.nDeriveIterations = (pMasterKey.second.nDeriveIterations + pMasterKey.second.nDeriveIterations * 100.0 / (double)elapsed2) / 2;
 
-                if (pMasterKey.second.nDeriveIterations < 25000)
-                    pMasterKey.second.nDeriveIterations = 25000;
+                unsigned int minRounds = (pMasterKey.second.nDerivationMethod == 1) ? 10000 : 100000;
+                if (pMasterKey.second.nDeriveIterations < minRounds)
+                    pMasterKey.second.nDeriveIterations = minRounds;
 
                 LogPrintf("Wallet passphrase changed to an nDeriveIterations of %i\n", pMasterKey.second.nDeriveIterations);
 
@@ -911,21 +914,29 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
     GetStrongRandBytes(&vMasterKey[0], WALLET_CRYPTO_KEY_SIZE);
 
     CMasterKey kMasterKey;
+    std::string kdfMode = GetArg("-walletkdf", "sha512");
+    kMasterKey.nDerivationMethod = (kdfMode == "scrypt") ? 1 : 0;
 
     kMasterKey.vchSalt.resize(WALLET_CRYPTO_SALT_SIZE);
     GetStrongRandBytes(&kMasterKey.vchSalt[0], WALLET_CRYPTO_SALT_SIZE);
 
     CCrypter crypter;
+    unsigned int baseRounds = (kMasterKey.nDerivationMethod == 1) ? 10000 : 50000;
+    unsigned int minRounds = (kMasterKey.nDerivationMethod == 1) ? 10000 : 100000;
     int64_t nStartTime = GetTimeMillis();
-    crypter.SetKeyFromPassphrase(strWalletPassphrase, kMasterKey.vchSalt, 25000, kMasterKey.nDerivationMethod);
-    kMasterKey.nDeriveIterations = 2500000 / ((double)(GetTimeMillis() - nStartTime));
+    crypter.SetKeyFromPassphrase(strWalletPassphrase, kMasterKey.vchSalt, baseRounds, kMasterKey.nDerivationMethod);
+    int64_t elapsed1 = std::max<int64_t>(1, GetTimeMillis() - nStartTime);
+    kMasterKey.nDeriveIterations = (unsigned int)((double)baseRounds * (200.0 / (double)elapsed1));
+    if (kMasterKey.nDeriveIterations < minRounds)
+        kMasterKey.nDeriveIterations = minRounds;
 
     nStartTime = GetTimeMillis();
     crypter.SetKeyFromPassphrase(strWalletPassphrase, kMasterKey.vchSalt, kMasterKey.nDeriveIterations, kMasterKey.nDerivationMethod);
-    kMasterKey.nDeriveIterations = (kMasterKey.nDeriveIterations + kMasterKey.nDeriveIterations * 100 / ((double)(GetTimeMillis() - nStartTime))) / 2;
+    int64_t elapsed2 = std::max<int64_t>(1, GetTimeMillis() - nStartTime);
+    kMasterKey.nDeriveIterations = (kMasterKey.nDeriveIterations + (unsigned int)(kMasterKey.nDeriveIterations * 200.0 / (double)elapsed2)) / 2;
 
-    if (kMasterKey.nDeriveIterations < 25000)
-        kMasterKey.nDeriveIterations = 25000;
+    if (kMasterKey.nDeriveIterations < minRounds)
+        kMasterKey.nDeriveIterations = minRounds;
 
     LogPrintf("Encrypting Wallet with an nDeriveIterations of %i\n", kMasterKey.nDeriveIterations);
 
@@ -1309,7 +1320,7 @@ bool CWallet::AbandonTransaction(const uint256& hashTx)
             walletdb.WriteTx(wtx);
             NotifyTransactionChanged(this, wtx.GetHash(), CT_UPDATED);
             // Iterate over all its outputs, and mark transactions in the wallet that spend them abandoned too
-            TxSpends::const_iterator iter = mapTxSpends.lower_bound(COutPoint(hashTx, 0));
+            TxSpends::const_iterator iter = mapTxSpends.lower_bound(COutPoint(now, 0));
             while (iter != mapTxSpends.end() && iter->first.hash == now) {
                 if (!done.count(iter->second)) {
                     todo.insert(iter->second);
@@ -2556,6 +2567,12 @@ bool CWallet::FundTransaction(CMutableTransaction& tx, CAmount& nFeeRet, bool ov
 bool CWallet::CreateTransaction(const vector<CRecipient>& vecSend, CWalletTx& wtxNew, CReserveKey& reservekey, CAmount& nFeeRet,
                                 int& nChangePosInOut, std::string& strFailReason, const CCoinControl* coinControl, bool sign)
 {
+    if (GetBoolArg("-stakingonly", false))
+    {
+        strFailReason = _("Wallet is isolated in -stakingonly mode; outgoing spending is disabled");
+        return false;
+    }
+
     CAmount nValue = 0;
     int nChangePosRequest = nChangePosInOut;
     unsigned int nSubtractFeeFromAmount = 0;
@@ -2812,7 +2829,7 @@ bool CWallet::CreateTransaction(const vector<CRecipient>& vecSend, CWalletTx& wt
                     return false;
                 }
 
-                CAmount nFeeNeeded = GetMinFee(nBytes, txNew.nVersion < 2 ? txNew.nTime : GetAdjustedTime());
+                CAmount nFeeNeeded = GetMinimumFee(nBytes, nTxConfirmTarget, mempool);
 
                 if (coinControl && nFeeNeeded > 0 && coinControl->nMinimumTotalFee > nFeeNeeded) {
                     nFeeNeeded = coinControl->nMinimumTotalFee;
@@ -2923,6 +2940,513 @@ bool CWallet::AddAccountingEntry(const CAccountingEntry& acentry, CWalletDB & pw
 CAmount CWallet::GetRequiredFee(unsigned int nTxBytes)
 {
     return std::max(minTxFee.GetFee(nTxBytes), ::minRelayTxFee.GetFee(nTxBytes));
+}
+
+CAmount CWallet::GetMinimumFee(unsigned int nTxBytes, unsigned int nConfirmTarget, const CTxMemPool& pool)
+{
+    // payTxFee is user-specified rate per kB (0 means use dynamic/smart fee estimation)
+    CAmount nFeeNeeded = payTxFee.GetFee(nTxBytes);
+    if (nFeeNeeded == 0) {
+        CFeeRate smartRate = pool.estimateSmartFee(nConfirmTarget);
+        if (smartRate.GetFeePerK() > 0) {
+            nFeeNeeded = smartRate.GetFee(nTxBytes);
+        } else {
+            nFeeNeeded = fallbackFee.GetFee(nTxBytes);
+        }
+        CAmount mempoolMin = pool.GetMinFee(GetArg("-maxmempool", DEFAULT_MAX_MEMPOOL_SIZE) * 1000000).GetFee(nTxBytes);
+        if (mempoolMin > nFeeNeeded)
+            nFeeNeeded = mempoolMin;
+    }
+    CAmount nRequired = std::max(GetRequiredFee(nTxBytes), GetMinFee(nTxBytes, GetAdjustedTime()));
+    if (nFeeNeeded < nRequired)
+        nFeeNeeded = nRequired;
+    if (maxTxFee > 0 && nFeeNeeded > maxTxFee)
+        nFeeNeeded = maxTxFee;
+    return nFeeNeeded;
+}
+
+bool CWallet::IsNearStandardSizeLimit(unsigned int nTxBytes)
+{
+    unsigned int nWarnBytes = (unsigned int)GetArg("-txsizewarnbytes", DEFAULT_TX_WARN_BYTES);
+    if (nWarnBytes >= MAX_STANDARD_TX_SIZE)
+        nWarnBytes = DEFAULT_TX_WARN_BYTES;
+    return nTxBytes >= nWarnBytes;
+}
+
+CAmount CWallet::GetLargeTxThreshold()
+{
+    CAmount nThreshold = DEFAULT_LARGE_TX_THRESHOLD;
+    if (mapArgs.count("-largetxthreshold")) {
+        CAmount parsed = 0;
+        if (ParseMoney(mapArgs["-largetxthreshold"], parsed) && parsed > 0)
+            nThreshold = parsed;
+    }
+    return nThreshold;
+}
+
+static unsigned int EstimateSignedTxBytes(const CWallet* pwallet, const CTransaction& tx, bool alreadySigned)
+{
+    if (alreadySigned)
+        return ::GetSerializeSize(tx, SER_NETWORK, PROTOCOL_VERSION);
+    CMutableTransaction txCopy(tx);
+    for (size_t i = 0; i < txCopy.vin.size(); ++i) {
+        const COutPoint& prev = txCopy.vin[i].prevout;
+        const CWalletTx* prevWtx = pwallet->GetWalletTx(prev.hash);
+        if (prevWtx && prev.n < prevWtx->vout.size()) {
+            SignatureData sigdata;
+            if (ProduceSignature(DummySignatureCreator(pwallet), prevWtx->vout[prev.n].scriptPubKey, sigdata)) {
+                UpdateTransaction(txCopy, i, sigdata);
+            }
+        }
+    }
+    return ::GetSerializeSize(CTransaction(txCopy), SER_NETWORK, PROTOCOL_VERSION);
+}
+
+struct PreparedWalletBatch
+{
+    CWalletTx wtx;
+    std::shared_ptr<CReserveKey> reserveKey;
+    std::shared_ptr<CReserveKey> destReserveKey;
+    UTXOBatchResult info;
+};
+
+bool CWallet::ConsolidateUTXOs(const UTXOConsolidationOptions& opts, std::vector<UTXOBatchResult>& batchesRet, std::string& strFailReason, const CCoinControl* coinControl)
+{
+    batchesRet.clear();
+    if (GetBoolArg("-stakingonly", false)) {
+        strFailReason = _("Wallet is isolated in -stakingonly mode; consolidation is disabled");
+        return false;
+    }
+    if (!opts.dryRun && IsLocked()) {
+        strFailReason = _("Error: Please enter the wallet passphrase with walletpassphrase first.");
+        return false;
+    }
+
+    unsigned int maxBytes = opts.maxBatchBytes ? std::min<unsigned int>(opts.maxBatchBytes, MAX_STANDARD_TX_SIZE - 5000) : DEFAULT_CONSOLIDATE_MAX_BYTES;
+    maxBytes = std::max<unsigned int>(2000, maxBytes);
+    int maxInputs = (opts.maxInputsPerTx > 1) ? std::min<int>(opts.maxInputsPerTx, 600) : DEFAULT_CONSOLIDATE_MAX_INPUTS;
+
+    LOCK2(cs_main, cs_wallet);
+
+    CAmount curFeePerKb = GetMinimumFee(1000, nTxConfirmTarget, mempool);
+    if (opts.maxFeeRatePerKb > 0 && curFeePerKb > opts.maxFeeRatePerKb) {
+        strFailReason = strprintf("Current fee rate (%s/kB) exceeds consolidation window limit (%s/kB)",
+                                  FormatMoney(curFeePerKb), FormatMoney(opts.maxFeeRatePerKb));
+        return false;
+    }
+
+    CTxDestination fixedDest;
+    bool useFixedDest = !opts.strTargetAddr.empty();
+    if (useFixedDest) {
+        fixedDest = DecodeDestination(opts.strTargetAddr);
+        if (!IsValidDestination(fixedDest)) {
+            strFailReason = _("Invalid consolidation target address");
+            return false;
+        }
+    }
+
+    std::vector<COutput> vAvailable;
+    AvailableCoins(vAvailable, true, opts.includeSelectedOnly ? coinControl : NULL);
+
+    std::vector<COutput> vEligible;
+    for (const COutput& out : vAvailable) {
+        if (!out.fSpendable || out.nDepth < opts.minConfirmations)
+            continue;
+        CAmount val = out.tx->vout[out.i].nValue;
+        if (opts.maxInputValue > 0 && val > opts.maxInputValue)
+            continue;
+        vEligible.push_back(out);
+    }
+
+    if (vEligible.size() < 2) {
+        strFailReason = _("Fewer than 2 eligible UTXOs available for consolidation");
+        return false;
+    }
+
+    std::sort(vEligible.begin(), vEligible.end(), [](const COutput& a, const COutput& b) {
+        return a.tx->vout[a.i].nValue < b.tx->vout[b.i].nValue;
+    });
+
+    std::vector<PreparedWalletBatch> prepared;
+    size_t idx = 0;
+    while (idx < vEligible.size()) {
+        size_t remaining = vEligible.size() - idx;
+        if (remaining < 2)
+            break;
+
+        size_t batchCount = std::min<size_t>(remaining, (size_t)maxInputs);
+        // Leave one leftover UTXO for a second batch if splitting cleanly avoids leaving a single orphan
+        if (remaining > batchCount && remaining - batchCount == 1 && batchCount > 2) {
+            batchCount--;
+        }
+
+        bool builtBatch = false;
+        while (batchCount >= 2) {
+            CCoinControl batchCC;
+            batchCC.fAllowOtherInputs = false;
+            CAmount nBatchIn = 0;
+            for (size_t k = 0; k < batchCount; ++k) {
+                const COutput& out = vEligible[idx + k];
+                batchCC.Select(COutPoint(out.tx->GetHash(), out.i));
+                nBatchIn += out.tx->vout[out.i].nValue;
+            }
+
+            std::shared_ptr<CReserveKey> destKey(new CReserveKey(this));
+            CTxDestination batchDest = fixedDest;
+            if (!useFixedDest) {
+                CPubKey pub;
+                if (!destKey->GetReservedKey(pub)) {
+                    strFailReason = _("Keypool ran out, please call keypoolrefill first");
+                    return false;
+                }
+                batchDest = pub.GetID();
+            }
+
+            CScript scriptPub = GetScriptForDestination(batchDest);
+            std::vector<CRecipient> vecSend;
+            CRecipient rcp = {scriptPub, nBatchIn, true};
+            vecSend.push_back(rcp);
+
+            PreparedWalletBatch batch;
+            batch.reserveKey.reset(new CReserveKey(this));
+            batch.destReserveKey = destKey;
+            CAmount nFee = 0;
+            int nChangePos = -1;
+            std::string err;
+            bool ok = CreateTransaction(vecSend, batch.wtx, *batch.reserveKey, nFee, nChangePos, err, &batchCC, !opts.dryRun);
+            if (!ok) {
+                if ((err == _("Transaction too large") || err == _("Transaction too large for fee policy")) && batchCount > 2) {
+                    batchCount = std::max<size_t>(2, (batchCount * 3) / 4);
+                    continue;
+                }
+                strFailReason = err;
+                return false;
+            }
+
+            unsigned int nActualBytes = EstimateSignedTxBytes(this, batch.wtx, !opts.dryRun);
+            if (nActualBytes > maxBytes && batchCount > 2) {
+                batchCount = std::max<size_t>(2, (batchCount * 3) / 4);
+                continue;
+            }
+
+            batch.info.txid = batch.wtx.GetHash();
+            batch.info.nInputs = (unsigned int)batch.wtx.vin.size();
+            batch.info.nBytes = nActualBytes;
+            batch.info.nTotalIn = nBatchIn;
+            batch.info.nFee = nFee;
+            batch.info.nNetOut = nBatchIn - nFee;
+            prepared.push_back(batch);
+            idx += batchCount;
+            builtBatch = true;
+            break;
+        }
+
+        if (!builtBatch) {
+            strFailReason = _("Could not fit consolidation batch inside standard transaction size limit");
+            return false;
+        }
+    }
+
+    if (prepared.empty()) {
+        strFailReason = _("No valid consolidation transactions could be prepared");
+        return false;
+    }
+
+    if (opts.dryRun) {
+        for (const auto& b : prepared)
+            batchesRet.push_back(b.info);
+        return true;
+    }
+
+    for (auto& b : prepared) {
+        if (!CommitTransaction(b.wtx, *b.reserveKey)) {
+            strFailReason = _("Failed to commit consolidation transaction");
+            return false;
+        }
+        if (!useFixedDest && b.destReserveKey)
+            b.destReserveKey->KeepKey();
+        b.info.txid = b.wtx.GetHash();
+        batchesRet.push_back(b.info);
+    }
+    return true;
+}
+
+bool CWallet::SendBatchToAddress(const CTxDestination& dest, CAmount nTotalAmount, bool fSubtractFeeFromAmount, unsigned int maxBatchBytes, CAmount maxChunkAmount, bool dryRun, std::vector<UTXOBatchResult>& batchesRet, std::string& strFailReason, const CCoinControl* coinControl)
+{
+    batchesRet.clear();
+    if (GetBoolArg("-stakingonly", false)) {
+        strFailReason = _("Wallet is isolated in -stakingonly mode; outgoing spending is disabled");
+        return false;
+    }
+    if (!IsValidDestination(dest)) {
+        strFailReason = _("Invalid Aetheris address");
+        return false;
+    }
+    if (nTotalAmount <= 0) {
+        strFailReason = _("Invalid amount");
+        return false;
+    }
+    if (!dryRun && IsLocked()) {
+        strFailReason = _("Error: Please enter the wallet passphrase with walletpassphrase first.");
+        return false;
+    }
+
+    unsigned int effectiveMaxBytes = maxBatchBytes ? std::min<unsigned int>(maxBatchBytes, MAX_STANDARD_TX_SIZE - 5000) : DEFAULT_CONSOLIDATE_MAX_BYTES;
+    effectiveMaxBytes = std::max<unsigned int>(2000, effectiveMaxBytes);
+    CScript scriptDest = GetScriptForDestination(dest);
+
+    LOCK2(cs_main, cs_wallet);
+
+    // Fast path: attempt a single standard transaction when no chunk cap is requested
+    if (maxChunkAmount <= 0) {
+        PreparedWalletBatch single;
+        single.reserveKey.reset(new CReserveKey(this));
+        std::vector<CRecipient> vecSend;
+        CRecipient rcp = {scriptDest, nTotalAmount, fSubtractFeeFromAmount};
+        vecSend.push_back(rcp);
+        CAmount nFee = 0;
+        int nChangePos = -1;
+        std::string singleErr;
+        if (CreateTransaction(vecSend, single.wtx, *single.reserveKey, nFee, nChangePos, singleErr, coinControl, !dryRun)) {
+            unsigned int nBytes = EstimateSignedTxBytes(this, single.wtx, !dryRun);
+            if (nBytes <= effectiveMaxBytes) {
+                if (!dryRun && !CommitTransaction(single.wtx, *single.reserveKey)) {
+                    strFailReason = _("The transaction was rejected");
+                    return false;
+                }
+                single.info.txid = single.wtx.GetHash();
+                single.info.nInputs = (unsigned int)single.wtx.vin.size();
+                single.info.nBytes = nBytes;
+                single.info.nFee = nFee;
+                single.info.nNetOut = fSubtractFeeFromAmount ? (nTotalAmount - nFee) : nTotalAmount;
+                single.info.nTotalIn = single.info.nNetOut + nFee;
+                batchesRet.push_back(single.info);
+                return true;
+            }
+        } else if (singleErr != _("Transaction too large") && singleErr != _("Transaction too large for fee policy")) {
+            strFailReason = singleErr;
+            return false;
+        }
+    }
+
+    // Multi-batch split path
+    std::vector<COutput> vCoins;
+    AvailableCoins(vCoins, true, coinControl);
+    std::vector<COutput> vSpendable;
+    for (const COutput& out : vCoins) {
+        if (out.fSpendable)
+            vSpendable.push_back(out);
+    }
+    std::sort(vSpendable.begin(), vSpendable.end(), [](const COutput& a, const COutput& b) {
+        return a.tx->vout[a.i].nValue > b.tx->vout[b.i].nValue;
+    });
+
+    std::set<COutPoint> usedOutpoints;
+    std::vector<PreparedWalletBatch> prepared;
+    CAmount nRemaining = nTotalAmount;
+
+    while (nRemaining > 0) {
+        std::vector<COutput> batchInputs;
+        CAmount batchInSum = 0;
+        CAmount desiredTarget = (maxChunkAmount > 0) ? std::min(nRemaining, maxChunkAmount) : nRemaining;
+
+        for (const COutput& out : vSpendable) {
+            COutPoint op(out.tx->GetHash(), out.i);
+            if (usedOutpoints.count(op))
+                continue;
+            batchInputs.push_back(out);
+            batchInSum += out.tx->vout[out.i].nValue;
+
+            unsigned int estBytes = (unsigned int)(batchInputs.size() * 148 + 80);
+            CAmount estSafeFee = GetMinimumFee(estBytes + 200, nTxConfirmTarget, mempool);
+            CAmount neededIn = fSubtractFeeFromAmount ? desiredTarget : (desiredTarget + estSafeFee);
+
+            if (batchInSum >= neededIn)
+                break;
+            if ((int)batchInputs.size() >= DEFAULT_CONSOLIDATE_MAX_INPUTS || estBytes >= effectiveMaxBytes - 4000)
+                break;
+        }
+
+        if (batchInputs.empty()) {
+            strFailReason = _("Insufficient funds");
+            return false;
+        }
+
+        bool builtBatch = false;
+        while (!batchInputs.empty()) {
+            CCoinControl batchCC;
+            batchCC.fAllowOtherInputs = false;
+            CAmount curIn = 0;
+            for (const COutput& out : batchInputs) {
+                batchCC.Select(COutPoint(out.tx->GetHash(), out.i));
+                curIn += out.tx->vout[out.i].nValue;
+            }
+
+            unsigned int estBytes = (unsigned int)(batchInputs.size() * 148 + 80);
+            CAmount estFee = GetMinimumFee(estBytes + 200, nTxConfirmTarget, mempool);
+            CAmount sendAmt = 0;
+            if (fSubtractFeeFromAmount) {
+                sendAmt = std::min(desiredTarget, curIn);
+            } else {
+                CAmount maxNet = curIn - estFee;
+                if (maxNet <= 0) {
+                    strFailReason = _("Insufficient funds after transaction fees");
+                    return false;
+                }
+                sendAmt = std::min(desiredTarget, maxNet);
+            }
+
+            PreparedWalletBatch batch;
+            batch.reserveKey.reset(new CReserveKey(this));
+            std::vector<CRecipient> vecSend;
+            CRecipient rcp = {scriptDest, sendAmt, fSubtractFeeFromAmount};
+            vecSend.push_back(rcp);
+
+            CAmount nFee = 0;
+            int nChangePos = -1;
+            std::string err;
+            bool ok = CreateTransaction(vecSend, batch.wtx, *batch.reserveKey, nFee, nChangePos, err, &batchCC, !dryRun);
+            if (!ok) {
+                if ((err == _("Transaction too large") || err == _("Transaction too large for fee policy")) && batchInputs.size() > 1) {
+                    size_t dropCount = std::max<size_t>(1, batchInputs.size() / 4);
+                    while (dropCount-- > 0 && batchInputs.size() > 1)
+                        batchInputs.pop_back();
+                    continue;
+                }
+                if (!fSubtractFeeFromAmount && err == _("Insufficient funds") && sendAmt > estFee) {
+                    // Trim once in case P2SH/multisig input fee slightly exceeded initial estimate
+                    CAmount retryAmt = sendAmt - std::max<CAmount>(nFee - estFee, COIN / 1000);
+                    if (retryAmt > 0) {
+                        vecSend[0].nAmount = retryAmt;
+                        batch.reserveKey.reset(new CReserveKey(this));
+                        ok = CreateTransaction(vecSend, batch.wtx, *batch.reserveKey, nFee, nChangePos, err, &batchCC, !dryRun);
+                        if (ok)
+                            sendAmt = retryAmt;
+                    }
+                }
+                if (!ok) {
+                    strFailReason = err;
+                    return false;
+                }
+            }
+
+            unsigned int nActualBytes = EstimateSignedTxBytes(this, batch.wtx, !dryRun);
+            if (nActualBytes > effectiveMaxBytes && batchInputs.size() > 1) {
+                size_t dropCount = std::max<size_t>(1, batchInputs.size() / 4);
+                while (dropCount-- > 0 && batchInputs.size() > 1)
+                    batchInputs.pop_back();
+                continue;
+            }
+
+            for (const CTxIn& txin : batch.wtx.vin)
+                usedOutpoints.insert(txin.prevout);
+
+            batch.info.txid = batch.wtx.GetHash();
+            batch.info.nInputs = (unsigned int)batch.wtx.vin.size();
+            batch.info.nBytes = nActualBytes;
+            batch.info.nFee = nFee;
+            batch.info.nNetOut = fSubtractFeeFromAmount ? (sendAmt - nFee) : sendAmt;
+            batch.info.nTotalIn = curIn;
+            prepared.push_back(batch);
+            nRemaining -= sendAmt;
+            builtBatch = true;
+            break;
+        }
+
+        if (!builtBatch) {
+            strFailReason = _("Unable to construct transaction batch within size limit");
+            return false;
+        }
+    }
+
+    if (dryRun) {
+        for (const auto& b : prepared)
+            batchesRet.push_back(b.info);
+        return true;
+    }
+
+    for (auto& b : prepared) {
+        if (!CommitTransaction(b.wtx, *b.reserveKey)) {
+            strFailReason = _("Failed to commit batch transaction");
+            return false;
+        }
+        b.info.txid = b.wtx.GetHash();
+        batchesRet.push_back(b.info);
+    }
+    return true;
+}
+
+bool CWallet::SafeAbandonTransaction(const uint256& hashTx, std::string& strReason)
+{
+    LOCK2(cs_main, cs_wallet);
+    if (!mapWallet.count(hashTx)) {
+        strReason = "Transaction not found in wallet";
+        return false;
+    }
+    const CWalletTx& wtx = mapWallet.at(hashTx);
+    if (wtx.GetDepthInMainChain() > 0) {
+        strReason = "Transaction is already confirmed in the blockchain";
+        return false;
+    }
+    {
+        LOCK(mempool.cs);
+        if (mempool.exists(hashTx)) {
+            strReason = "Transaction is still in local mempool; wait for expiry/eviction before abandoning";
+            return false;
+        }
+    }
+    if (wtx.isAbandoned()) {
+        strReason = "Transaction is already marked as abandoned";
+        return false;
+    }
+    if (!AbandonTransaction(hashTx)) {
+        strReason = "Transaction not eligible for abandonment";
+        return false;
+    }
+    return true;
+}
+
+int CWallet::RebroadcastTransaction(const uint256& hashTx, std::string& strReason)
+{
+    if (!fBroadcastTransactions) {
+        strReason = "Wallet broadcast is disabled (-walletbroadcast=0)";
+        return -1;
+    }
+    LOCK2(cs_main, cs_wallet);
+    if (!mapWallet.count(hashTx)) {
+        strReason = "Transaction not found in wallet";
+        return -1;
+    }
+    CWalletTx& wtx = mapWallet[hashTx];
+    if (wtx.IsCoinBase() || wtx.IsCoinStake()) {
+        strReason = "Coinbase/coinstake transactions cannot be rebroadcast";
+        return -1;
+    }
+    if (wtx.isAbandoned()) {
+        strReason = "Transaction is marked as abandoned";
+        return -1;
+    }
+    if (wtx.GetDepthInMainChain() > 0) {
+        strReason = "Transaction is already confirmed in the blockchain";
+        return -1;
+    }
+    CValidationState state;
+    if (!wtx.InMempool() && !wtx.AcceptToMemoryPool(false, maxTxFee, state)) {
+        strReason = strprintf("Mempool rejected transaction: %s", state.GetRejectReason());
+        return -1;
+    }
+    RelayTransaction((const CTransaction&)wtx);
+    int nPeersNotified = 0;
+    {
+        LOCK(cs_vNodes);
+        for (CNode* pnode : vNodes) {
+            if (!pnode->fDisconnect && pnode->fRelayTxes) {
+                pnode->ForcePushTxInventory(hashTx);
+                nPeersNotified++;
+            }
+        }
+    }
+    return nPeersNotified;
 }
 
 
@@ -3717,6 +4241,11 @@ std::string CWallet::GetWalletHelpString(bool showDebug)
     strUsage += HelpMessageOpt("-wallet=<file>", _("Specify wallet file (within data directory)") + " " + strprintf(_("(default: %s)"), DEFAULT_WALLET_DAT));
     strUsage += HelpMessageOpt("-walletbroadcast", _("Make the wallet broadcast transactions") + " " + strprintf(_("(default: %u)"), DEFAULT_WALLETBROADCAST));
     strUsage += HelpMessageOpt("-walletnotify=<cmd>", _("Execute command when a wallet transaction changes (%s in cmd is replaced by TxID)"));
+    strUsage += HelpMessageOpt("-stakingonly", _("Isolate wallet in staking-only mode and block outgoing spend transactions (default: 0)"));
+    strUsage += HelpMessageOpt("-largetxthreshold=<amt>", strprintf(_("Amount threshold (in %s) triggering extra confirmation warnings (default: %s)"),
+                                                                        CURRENCY_UNIT, FormatMoney(DEFAULT_LARGE_TX_THRESHOLD)));
+    strUsage += HelpMessageOpt("-walletkdf=<sha512|scrypt>", _("Key derivation function used by encryptwallet (default: sha512)"));
+    strUsage += HelpMessageOpt("-allowunencryptedexport", _("Allow dumpprivkey/dumpwallet on unencrypted wallets (default: 0)"));
     strUsage += HelpMessageOpt("-zapwallettxes=<mode>", _("Delete all wallet transactions and only recover those parts of the blockchain through -rescan on startup") +
                                " " + _("(1 = keep tx meta data e.g. account owner and payment request information, 2 = drop tx meta data)"));
 
@@ -3943,6 +4472,19 @@ bool CWallet::ParameterInteraction()
     }
     nTxConfirmTarget = GetArg("-txconfirmtarget", DEFAULT_TX_CONFIRM_TARGET);
     bSpendZeroConfChange = GetBoolArg("-spendzeroconfchange", DEFAULT_SPEND_ZEROCONF_CHANGE);
+
+    if (mapArgs.count("-walletkdf")) {
+        std::string kdf = GetArg("-walletkdf", "sha512");
+        if (kdf != "sha512" && kdf != "scrypt") {
+            return InitError(strprintf(_("Invalid value for -walletkdf='%s' (expected 'sha512' or 'scrypt')"), kdf));
+        }
+    }
+    if (mapArgs.count("-largetxthreshold")) {
+        CAmount nThresh = 0;
+        if (!ParseMoney(mapArgs["-largetxthreshold"], nThresh) || nThresh <= 0) {
+            return InitError(AmountErrMsg("largetxthreshold", mapArgs["-largetxthreshold"]));
+        }
+    }
 
     return true;
 }

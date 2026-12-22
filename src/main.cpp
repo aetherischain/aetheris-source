@@ -876,6 +876,12 @@ unsigned int LimitOrphanTxSize(unsigned int nMaxOrphans) EXCLUSIVE_LOCKS_REQUIRE
     return nEvicted;
 }
 
+unsigned int GetOrphanTxCount()
+{
+    LOCK(cs_main);
+    return mapOrphanTransactions.size();
+}
+
 bool IsFinalTx(const CTransaction &tx, int nBlockHeight, int64_t nBlockTime)
 {
     if (tx.nLockTime == 0)
@@ -2481,6 +2487,10 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     int nLockTimeFlags = 0;
     if (chainparams.GetConsensus().IsProtocolV3_1(block.GetBlockTime())) {
         flags |= SCRIPT_VERIFY_CHECKSEQUENCEVERIFY;
+        nLockTimeFlags |= LOCKTIME_VERIFY_SEQUENCE;
+    }
+    if (chainparams.GetConsensus().IsV4ForkActive(pindex->nHeight)) {
+        flags |= SCRIPT_VERIFY_CHECKSEQUENCEVERIFY | SCRIPT_VERIFY_ENABLE_SIGHASH_FORKID;
         nLockTimeFlags |= LOCKTIME_VERIFY_SEQUENCE;
     }
 
@@ -5407,6 +5417,21 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
 
         LOCK(cs_main);
 
+        const int64_t nMaxTxInvPerMin = GetArg("-maxtxinvpermin", DEFAULT_MAX_TX_INV_PER_MIN);
+        bool fTxInvRateExceeded = false;
+        if (!fBlocksOnly && !pfrom->fWhitelisted && nMaxTxInvPerMin > 0) {
+            unsigned int nNonBlockInv = 0;
+            for (const CInv& invItem : vInv) {
+                if (invItem.type != MSG_BLOCK)
+                    ++nNonBlockInv;
+            }
+            if (nNonBlockInv > 0 && !pfrom->AllowTxRelayRate(GetTime(), nNonBlockInv, nMaxTxInvPerMin, true)) {
+                fTxInvRateExceeded = true;
+                LogPrint("net", "TX inv rate limit exceeded from peer=%d (%u items, limit %d/min)\n", pfrom->id, nNonBlockInv, (int)nMaxTxInvPerMin);
+                Misbehaving(pfrom->GetId(), 10);
+            }
+        }
+
         std::vector<CInv> vToFetch;
 
         for (unsigned int nInv = 0; nInv < vInv.size(); nInv++)
@@ -5449,7 +5474,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
                 pfrom->AddInventoryKnown(inv);
                 if (fBlocksOnly)
                     LogPrint("net", "transaction (%s) inv sent in violation of protocol peer=%d\n", inv.hash.ToString(), pfrom->id);
-                else if (!fAlreadyHave && !fImporting && !fReindex && !IsInitialBlockDownload())
+                else if (!fAlreadyHave && !fImporting && !fReindex && !IsInitialBlockDownload() && !fTxInvRateExceeded)
                     pfrom->AskFor(inv);
             }
 
@@ -5635,6 +5660,15 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
         if (!fRelayTxes && (!pfrom->fWhitelisted || !GetBoolArg("-whitelistrelay", DEFAULT_WHITELISTRELAY)))
         {
             LogPrint("net", "transaction sent in violation of protocol peer=%d\n", pfrom->id);
+            return true;
+        }
+
+        const int64_t nMaxTxPerMin = GetArg("-maxtxinvpermin", DEFAULT_MAX_TX_INV_PER_MIN);
+        if (!pfrom->fWhitelisted && nMaxTxPerMin > 0 && !pfrom->AllowTxRelayRate(GetTime(), 1, nMaxTxPerMin, false))
+        {
+            LogPrint("net", "TX message rate limit exceeded from peer=%d (limit %d/min)\n", pfrom->id, (int)nMaxTxPerMin);
+            LOCK(cs_main);
+            Misbehaving(pfrom->GetId(), 10);
             return true;
         }
 

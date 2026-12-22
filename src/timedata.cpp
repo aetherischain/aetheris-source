@@ -87,6 +87,14 @@ void AddTimeData(const CNetAddr& ip, int64_t nOffsetSample)
         {
             nTimeOffset = nMedian;
         }
+        static bool fPosDriftWarned = false;
+        if (abs64(nMedian) > 10 && !fPosDriftWarned)
+        {
+            fPosDriftWarned = true;
+            std::string strDriftWarning = strprintf(_("Warning: local clock differs from peers by %d seconds (PoS V2 future drift limit is 15s). Ensure NTP is synchronized on staking nodes."), (int)nMedian);
+            if (strMiscWarning.empty())
+                strMiscWarning = strDriftWarning;
+        }
         else
         {
             nTimeOffset = 0;

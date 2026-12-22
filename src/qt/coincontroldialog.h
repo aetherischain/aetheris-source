@@ -107,6 +107,7 @@ private Q_SLOTS:
     void headerSectionClicked(int);
     void buttonBoxClicked(QAbstractButton*);
     void buttonSelectAllClicked();
+    void buttonConsolidateClicked();
     void updateLabelLocked();
 };
 

@@ -3,6 +3,9 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "wallet/wallet.h"
+#include "main.h"
+#include "policy/policy.h"
+#include "txmempool.h"
 
 #include <set>
 #include <stdint.h>
@@ -351,6 +354,16 @@ BOOST_AUTO_TEST_CASE(ApproximateBestSubset)
     BOOST_CHECK(wallet.SelectCoinsMinConf(1003 * COIN, 1, 6, 0, vCoins, setCoinsRet, nValueRet));
     BOOST_CHECK_EQUAL(nValueRet, 1003 * COIN);
     BOOST_CHECK_EQUAL(setCoinsRet.size(), 2U);
+}
+
+BOOST_AUTO_TEST_CASE(aetheris_v133_fee_and_thresholds)
+{
+    BOOST_CHECK(!CWallet::IsNearStandardSizeLimit(74999));
+    BOOST_CHECK(CWallet::IsNearStandardSizeLimit(75000));
+    BOOST_CHECK(CWallet::IsNearStandardSizeLimit(MAX_STANDARD_TX_SIZE));
+
+    BOOST_CHECK_EQUAL(CWallet::GetLargeTxThreshold(), DEFAULT_LARGE_TX_THRESHOLD);
+    BOOST_CHECK(CWallet::GetMinimumFee(1000, 2, mempool) >= ::minRelayTxFee.GetFee(1000));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

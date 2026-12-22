@@ -566,6 +566,10 @@ UniValue dumpprivkey(const UniValue& params, bool fHelp)
 
     EnsureWalletIsUnlocked();
 
+    if (!pwalletMain->IsCrypted() && !GetBoolArg("-allowunencryptedexport", false)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Key export blocked on unencrypted wallet. Encrypt the wallet first or start with -allowunencryptedexport.");
+    }
+
     std::string strAddress = params[0].get_str();
     CTxDestination dest = DecodeDestination(strAddress);
     if (!IsValidDestination(dest)) {
@@ -604,6 +608,13 @@ UniValue dumpwallet(const UniValue& params, bool fHelp)
     LOCK2(cs_main, pwalletMain->cs_wallet);
 
     EnsureWalletIsUnlocked();
+
+    if (fWalletUnlockStakingOnly)
+        throw JSONRPCError(RPC_WALLET_UNLOCK_NEEDED, "Wallet is unlocked for staking only.");
+
+    if (!pwalletMain->IsCrypted() && !GetBoolArg("-allowunencryptedexport", false)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Wallet dump blocked on unencrypted wallet. Encrypt the wallet first or start with -allowunencryptedexport.");
+    }
 
     ofstream file;
     file.open(params[0].get_str().c_str());

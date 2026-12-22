@@ -1023,6 +1023,47 @@ struct CompareBlocksByHeight
     }
 };
 
+static void CollectChainTips(std::set<const CBlockIndex*, CompareBlocksByHeight>& setTips)
+{
+    AssertLockHeld(cs_main);
+    std::set<const CBlockIndex*> setOrphans;
+    std::set<const CBlockIndex*> setPrevs;
+
+    BOOST_FOREACH(const PAIRTYPE(const uint256, CBlockIndex*)& item, mapBlockIndex)
+    {
+        if (!chainActive.Contains(item.second)) {
+            setOrphans.insert(item.second);
+            setPrevs.insert(item.second->pprev);
+        }
+    }
+
+    for (std::set<const CBlockIndex*>::iterator it = setOrphans.begin(); it != setOrphans.end(); ++it)
+    {
+        if (setPrevs.erase(*it) == 0) {
+            setTips.insert(*it);
+        }
+    }
+
+    // Always report the currently active tip.
+    if (chainActive.Tip())
+        setTips.insert(chainActive.Tip());
+}
+
+static std::string GetChainTipStatus(const CBlockIndex* block)
+{
+    if (chainActive.Contains(block))
+        return "active";
+    if (block->nStatus & BLOCK_FAILED_MASK)
+        return "invalid";
+    if (block->nChainTx == 0)
+        return "headers-only";
+    if (block->IsValid(BLOCK_VALID_SCRIPTS))
+        return "valid-fork";
+    if (block->IsValid(BLOCK_VALID_TREE))
+        return "valid-headers";
+    return "unknown";
+}
+
 UniValue getchaintips(const UniValue& params, bool fHelp)
 {
     if (fHelp || params.size() != 0)
@@ -1058,34 +1099,8 @@ UniValue getchaintips(const UniValue& params, bool fHelp)
 
     LOCK(cs_main);
 
-    /*
-     * Idea:  the set of chain tips is chainActive.tip, plus orphan blocks which do not have another orphan building off of them. 
-     * Algorithm:
-     *  - Make one pass through mapBlockIndex, picking out the orphan blocks, and also storing a set of the orphan block's pprev pointers.
-     *  - Iterate through the orphan blocks. If the block isn't pointed to by another orphan, it is a chain tip.
-     *  - add chainActive.Tip()
-     */
     std::set<const CBlockIndex*, CompareBlocksByHeight> setTips;
-    std::set<const CBlockIndex*> setOrphans;
-    std::set<const CBlockIndex*> setPrevs;
-
-    BOOST_FOREACH(const PAIRTYPE(const uint256, CBlockIndex*)& item, mapBlockIndex)
-    {
-        if (!chainActive.Contains(item.second)) {
-            setOrphans.insert(item.second);
-            setPrevs.insert(item.second->pprev);
-        }
-    }
-
-    for (std::set<const CBlockIndex*>::iterator it = setOrphans.begin(); it != setOrphans.end(); ++it)
-    {
-        if (setPrevs.erase(*it) == 0) {
-            setTips.insert(*it);
-        }
-    }
-
-    // Always report the currently active tip.
-    setTips.insert(chainActive.Tip());
+    CollectChainTips(setTips);
 
     /* Construct the output array.  */
     UniValue res(UniValue::VARR);
@@ -1097,33 +1112,98 @@ UniValue getchaintips(const UniValue& params, bool fHelp)
 
         const int branchLen = block->nHeight - chainActive.FindFork(block)->nHeight;
         obj.push_back(Pair("branchlen", branchLen));
-
-        string status;
-        if (chainActive.Contains(block)) {
-            // This block is part of the currently active chain.
-            status = "active";
-        } else if (block->nStatus & BLOCK_FAILED_MASK) {
-            // This block or one of its ancestors is invalid.
-            status = "invalid";
-        } else if (block->nChainTx == 0) {
-            // This block cannot be connected because full block data for it or one of its parents is missing.
-            status = "headers-only";
-        } else if (block->IsValid(BLOCK_VALID_SCRIPTS)) {
-            // This block is fully validated, but no longer part of the active chain. It was probably the active block once, but was reorganized.
-            status = "valid-fork";
-        } else if (block->IsValid(BLOCK_VALID_TREE)) {
-            // The headers for this block are valid, but it has not been validated. It was probably never part of the most-work chain.
-            status = "valid-headers";
-        } else {
-            // No clue.
-            status = "unknown";
-        }
-        obj.push_back(Pair("status", status));
+        obj.push_back(Pair("status", GetChainTipStatus(block)));
 
         res.push_back(obj);
     }
 
     return res;
+}
+
+UniValue getforkstats(const UniValue& params, bool fHelp)
+{
+    if (fHelp || params.size() != 0)
+        throw runtime_error(
+            "getforkstats\n"
+            "Return orphan/stale fork telemetry, active checkpoint status, and orphan tx pool counts for pool monitoring.\n"
+            "\nResult:\n"
+            "{\n"
+            "  \"height\": n,                           (numeric) active tip height\n"
+            "  \"bestblockhash\": \"hash\",             (string) active tip hash\n"
+            "  \"active_fork_tips\": n,                 (numeric) non-active chain tips known\n"
+            "  \"valid_forks\": n,                      (numeric) validated stale/reorg fork tips\n"
+            "  \"invalid_blocks\": n,                   (numeric) invalid tip branches\n"
+            "  \"orphan_tx_count\": n,                  (numeric) orphan transactions currently buffered\n"
+            "  \"max_reorg_depth\": n,                  (numeric) consensus maximum reorganization depth\n"
+            "  \"last_compiled_checkpoint_height\": n,  (numeric) highest compiled checkpoint height\n"
+            "  \"last_compiled_checkpoint_hash\": \"h\",(string) highest compiled checkpoint hash\n"
+            "  \"last_verified_checkpoint_height\": n,  (numeric) highest verified checkpoint on disk (-1 if below)\n"
+            "  \"recent_stale_tips\": [ ... ]           (array) up to 20 recent non-active tips within max_reorg_depth\n"
+            "}\n"
+            "\nExamples:\n"
+            + HelpExampleCli("getforkstats", "")
+            + HelpExampleRpc("getforkstats", "")
+        );
+
+    LOCK(cs_main);
+    std::set<const CBlockIndex*, CompareBlocksByHeight> setTips;
+    CollectChainTips(setTips);
+
+    int activeHeight = chainActive.Height();
+    std::string bestHash = chainActive.Tip() ? chainActive.Tip()->GetBlockHash().GetHex() : "";
+    int maxReorg = Params().GetConsensus().nMaxReorganizationDepth;
+
+    int forkTips = 0;
+    int validForks = 0;
+    int invalidTips = 0;
+    UniValue recentStale(UniValue::VARR);
+
+    for (const CBlockIndex* block : setTips) {
+        if (!block || chainActive.Contains(block))
+            continue;
+        ++forkTips;
+        std::string status = GetChainTipStatus(block);
+        if (status == "valid-fork")
+            ++validForks;
+        else if (status == "invalid")
+            ++invalidTips;
+
+        int age = activeHeight - block->nHeight;
+        if (age <= maxReorg && recentStale.size() < 20) {
+            UniValue tipObj(UniValue::VOBJ);
+            tipObj.push_back(Pair("height", block->nHeight));
+            tipObj.push_back(Pair("hash", block->GetBlockHash().GetHex()));
+            tipObj.push_back(Pair("branchlen", block->nHeight - chainActive.FindFork(block)->nHeight));
+            tipObj.push_back(Pair("status", status));
+            tipObj.push_back(Pair("age_blocks", age));
+            recentStale.push_back(tipObj);
+        }
+    }
+
+    int lastCompiledHeight = 0;
+    std::string lastCompiledHash = "";
+    const MapCheckpoints& checkpoints = Params().Checkpoints().mapCheckpoints;
+    if (!checkpoints.empty()) {
+        lastCompiledHeight = checkpoints.rbegin()->first;
+        lastCompiledHash = checkpoints.rbegin()->second.GetHex();
+    }
+
+    CBlockIndex* pindexLastCp = Checkpoints::GetLastCheckpoint(Params().Checkpoints());
+    int lastVerifiedHeight = pindexLastCp ? pindexLastCp->nHeight : -1;
+
+    UniValue ret(UniValue::VOBJ);
+    ret.push_back(Pair("height", activeHeight));
+    ret.push_back(Pair("bestblockhash", bestHash));
+    ret.push_back(Pair("active_fork_tips", forkTips));
+    ret.push_back(Pair("valid_forks", validForks));
+    ret.push_back(Pair("invalid_blocks", invalidTips));
+    ret.push_back(Pair("orphan_tx_count", (int)GetOrphanTxCount()));
+    ret.push_back(Pair("max_reorg_depth", maxReorg));
+    ret.push_back(Pair("last_compiled_checkpoint_height", lastCompiledHeight));
+    ret.push_back(Pair("last_compiled_checkpoint_hash", lastCompiledHash));
+    ret.push_back(Pair("last_verified_checkpoint_height", lastVerifiedHeight));
+    ret.push_back(Pair("recent_stale_tips", recentStale));
+    return ret;
 }
 
 UniValue mempoolInfoToJSON()
@@ -1246,6 +1326,7 @@ static const CRPCCommand commands[] =
     { "blockchain",         "getblockhash",           &getblockhash,           true  },
     { "blockchain",         "getblockheader",         &getblockheader,         true  },
     { "blockchain",         "getchaintips",           &getchaintips,           true  },
+    { "blockchain",         "getforkstats",           &getforkstats,           true  },
     { "blockchain",         "getdifficulty",          &getdifficulty,          true  },
     { "blockchain",         "getmempoolancestors",    &getmempoolancestors,    true  },
     { "blockchain",         "getmempooldescendants",  &getmempooldescendants,  true  },

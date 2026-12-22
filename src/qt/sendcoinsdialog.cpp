@@ -18,6 +18,7 @@
 #include "coincontrol.h"
 #include "dstencode.h"
 #include "main.h" // mempool and minRelayTxFee
+#include "policy/policy.h"
 #include "ui_interface.h"
 #include "txmempool.h"
 #include "wallet/wallet.h"
@@ -230,10 +231,62 @@ void SendCoinsDialog::on_sendButton_clicked()
     // prepare transaction for getting txFee earlier
     WalletModelTransaction currentTransaction(recipients);
     WalletModel::SendCoinsReturn prepareStatus;
-    if (model->getOptionsModel()->getCoinControlFeatures()) // coin control enabled
-        prepareStatus = model->prepareTransaction(currentTransaction, CoinControlDialog::coinControl);
-    else
-        prepareStatus = model->prepareTransaction(currentTransaction);
+    const CCoinControl *activeCoinControl = model->getOptionsModel()->getCoinControlFeatures() ? CoinControlDialog::coinControl : NULL;
+    prepareStatus = model->prepareTransaction(currentTransaction, activeCoinControl);
+
+    // Assisted split/batching when fragmented UTXOs exceed standard mempool tx size limit
+    if (prepareStatus.status == WalletModel::TransactionTooLarge && recipients.size() == 1 && !recipients[0].paymentRequest.IsInitialized()) {
+        QString batchAsk = tr("This transaction exceeds the 100 kB standard mempool size limit due to fragmented UTXOs.\n\n"
+                              "Would you like to preview splitting it automatically into multiple standard-sized batches?");
+        if (QMessageBox::question(this, tr("Transaction Exceeds Size Limit"), batchAsk, QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) == QMessageBox::Yes) {
+            std::vector<UTXOBatchResult> preview;
+            QString batchErr;
+            if (!model->sendBatchToAddress(recipients[0].address, recipients[0].amount, recipients[0].fSubtractFeeFromAmount, true, preview, batchErr, activeCoinControl)) {
+                QMessageBox::warning(this, tr("Batch Split Failed"), batchErr);
+                fNewRecipientAllowed = true;
+                return;
+            }
+            CAmount totalBatchFee = 0;
+            CAmount totalBatchNet = 0;
+            unsigned int totalBatchInputs = 0;
+            for (size_t i = 0; i < preview.size(); ++i) {
+                totalBatchFee += preview[i].nFee;
+                totalBatchNet += preview[i].nNetOut;
+                totalBatchInputs += preview[i].nInputs;
+            }
+            int displayUnit = model->getOptionsModel()->getDisplayUnit();
+            QString addr = recipients[0].address;
+            QString addrPreview = addr.length() > 16 ? (addr.left(10) + "..." + addr.right(6)) : addr;
+            QString confirmBatch = tr("Assisted Batch Payment Plan:\n\n"
+                                      "Recipient: %1\n"
+                                      "Batches: %2 standard transactions\n"
+                                      "Total Inputs: %3\n"
+                                      "Net Amount Delivered: %4\n"
+                                      "Total Estimated Fee: %5\n\n"
+                                      "Step 1/2: Do you want to proceed with sending all %2 batches?")
+                .arg(addrPreview)
+                .arg((int)preview.size())
+                .arg(totalBatchInputs)
+                .arg(BitcoinUnits::formatWithUnit(displayUnit, totalBatchNet))
+                .arg(BitcoinUnits::formatWithUnit(displayUnit, totalBatchFee));
+            if (QMessageBox::question(this, tr("Confirm Batch Send (Step 1/2)"), confirmBatch, QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes &&
+                QMessageBox::warning(this, tr("Final Batch Confirmation (Step 2/2)"),
+                    tr("Confirm sending %1 across %2 separate transactions to %3?").arg(BitcoinUnits::formatWithUnit(displayUnit, totalBatchNet)).arg((int)preview.size()).arg(addr),
+                    QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes) {
+                std::vector<UTXOBatchResult> committed;
+                if (!model->sendBatchToAddress(recipients[0].address, recipients[0].amount, recipients[0].fSubtractFeeFromAmount, false, committed, batchErr, activeCoinControl)) {
+                    QMessageBox::critical(this, tr("Batch Send Failed"), batchErr);
+                } else {
+                    accept();
+                    CoinControlDialog::coinControl->UnSelectAll();
+                    coinControlUpdateLabels();
+                    QMessageBox::information(this, tr("Batch Send Complete"), tr("Successfully broadcast %1 batch transactions.").arg((int)committed.size()));
+                }
+            }
+        }
+        fNewRecipientAllowed = true;
+        return;
+    }
 
     // process prepareStatus and on error generate message shown to user
     processSendCoinsReturn(prepareStatus,
@@ -245,6 +298,8 @@ void SendCoinsDialog::on_sendButton_clicked()
     }
 
     CAmount txFee = currentTransaction.getTransactionFee();
+    unsigned int txBytes = currentTransaction.getTransactionSize();
+    unsigned int inputCount = currentTransaction.getTransaction() ? (unsigned int)currentTransaction.getTransaction()->vin.size() : 0;
 
     // Format confirmation message
     QStringList formatted;
@@ -253,9 +308,12 @@ void SendCoinsDialog::on_sendButton_clicked()
         // generate bold amount string
         QString amount = "<b>" + BitcoinUnits::formatHtmlWithUnit(model->getOptionsModel()->getDisplayUnit(), rcp.amount);
         amount.append("</b>");
-        // generate monospace address string
-        QString address = "<span style='font-family: monospace;'>" + rcp.address;
-        address.append("</span>");
+        // generate monospace address string with prefix/suffix verification highlight
+        QString addrEscaped = GUIUtil::HtmlEscape(rcp.address);
+        QString prefixCheck = GUIUtil::HtmlEscape(rcp.address.left(std::min(10, rcp.address.length())));
+        QString suffixCheck = GUIUtil::HtmlEscape(rcp.address.right(std::min(6, rcp.address.length())));
+        QString address = "<span style='font-family: monospace;'>" + addrEscaped + "</span>"
+            + QString("<br /><span style='font-size:9pt;color:#666;'>Checksum verified | Prefix: <b>%1</b> ... Suffix: <b>%2</b></span>").arg(prefixCheck, suffixCheck);
 
         QString recipientElement;
 
@@ -294,13 +352,25 @@ void SendCoinsDialog::on_sendButton_clicked()
         questionString.append("</span> ");
         questionString.append(tr("added as transaction fee"));
 
-        // append transaction size
-        questionString.append(" (" + QString::number((double)currentTransaction.getTransactionSize() / 1000) + " kB)");
+        // append transaction size, input count, and effective fee/kB rate
+        CAmount feePerKb = txBytes > 0 ? (txFee * 1000 / txBytes) : txFee;
+        questionString.append(QString(" (%1 kB, %2 input(s), %3/kB)")
+            .arg(QString::number((double)txBytes / 1000, 'f', 2))
+            .arg(inputCount)
+            .arg(BitcoinUnits::formatWithUnit(model->getOptionsModel()->getDisplayUnit(), feePerKb)));
+    }
+
+    if (model->isNearStandardSizeLimit(txBytes)) {
+        questionString.append(QString("<br /><span style='color:#cc5500;font-weight:bold;'>%1</span>")
+            .arg(tr("WARNING: Transaction size (%1 / %2 kB) is close to the standard mempool limit. Consider consolidating UTXOs or splitting.")
+                .arg(QString::number((double)txBytes / 1000.0, 'f', 2))
+                .arg(QString::number((double)MAX_STANDARD_TX_SIZE / 1000.0, 'f', 0))));
     }
 
     // add total amount in all subdivision units
     questionString.append("<hr />");
-    CAmount totalAmount = currentTransaction.getTotalTransactionAmount() + txFee;
+    CAmount totalSendAmount = currentTransaction.getTotalTransactionAmount();
+    CAmount totalAmount = totalSendAmount + txFee;
     QStringList alternativeUnits;
     Q_FOREACH(BitcoinUnits::Unit u, BitcoinUnits::availableUnits())
     {
@@ -321,6 +391,27 @@ void SendCoinsDialog::on_sendButton_clicked()
     {
         fNewRecipientAllowed = true;
         return;
+    }
+
+    // Step 2 explicit anti-human-error confirmation for large transfers
+    if (totalSendAmount >= model->getLargeTxThreshold()) {
+        QString primaryTarget = recipients[0].address;
+        if (recipients.size() > 1)
+            primaryTarget += tr(" (+%1 more recipient(s))").arg(recipients.size() - 1);
+        QString secondConfirmMsg = tr("LARGE TRANSACTION SECOND CONFIRMATION (Step 2/2)\n\n"
+                                      "Amount: %1\n"
+                                      "Fee: %2 (%3 input(s), %4 kB)\n"
+                                      "Recipient: %5\n\n"
+                                      "Verify the address prefix and last 6 characters carefully. Send now?")
+            .arg(BitcoinUnits::formatWithUnit(model->getOptionsModel()->getDisplayUnit(), totalSendAmount))
+            .arg(BitcoinUnits::formatWithUnit(model->getOptionsModel()->getDisplayUnit(), txFee))
+            .arg(inputCount)
+            .arg(QString::number((double)txBytes / 1000.0, 'f', 2))
+            .arg(primaryTarget);
+        if (QMessageBox::warning(this, tr("Large Transfer Verification (Step 2/2)"), secondConfirmMsg, QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+            fNewRecipientAllowed = true;
+            return;
+        }
     }
 
     // now send the prepared transaction
@@ -525,6 +616,10 @@ void SendCoinsDialog::processSendCoinsReturn(const WalletModel::SendCoinsReturn 
     case WalletModel::TransactionCreationFailed:
         msgParams.first = tr("Transaction creation failed!");
         msgParams.second = CClientUIInterface::MSG_ERROR;
+        break;
+    case WalletModel::TransactionTooLarge:
+        msgParams.first = tr("Transaction exceeds the maximum standard size limit (100 kB). Please consolidate UTXOs or split into batches.");
+        msgParams.second = CClientUIInterface::MSG_WARNING;
         break;
     case WalletModel::TransactionCommitFailed:
         msgParams.first = tr("The transaction was rejected! This might happen if some of the coins in your wallet were already spent, such as if you used a copy of wallet.dat and coins were spent in the copy but not marked as spent here.");

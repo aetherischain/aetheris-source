@@ -13,6 +13,8 @@
 #include "ui_interface.h"
 
 #include <deque>
+#include <map>
+#include <mutex>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -194,6 +196,63 @@ static bool ClientAllowed(const CNetAddr& netaddr)
     return false;
 }
 
+struct HTTPRateBucket
+{
+    double tokens;
+    int64_t lastRefillMs;
+};
+static std::mutex cs_httpRateLimit;
+static std::map<std::string, HTTPRateBucket> mapHttpRateBuckets;
+
+/** Per-IP token-bucket rate limiter for non-local RPC clients (or all if -rpcratelimitlocal=1) */
+static bool HTTPRateLimitAllowed(const CNetAddr& netaddr)
+{
+    int64_t ratePerSec = GetArg("-rpcratelimit", DEFAULT_HTTP_RATELIMIT);
+    if (ratePerSec <= 0)
+        return true;
+    if (netaddr.IsLocal() && !GetBoolArg("-rpcratelimitlocal", false))
+        return true;
+
+    int64_t burst = std::max<int64_t>(ratePerSec, GetArg("-rpcratelimitburst", DEFAULT_HTTP_RATELIMIT_BURST));
+    int64_t nowMs = GetTimeMillis();
+    std::string key = netaddr.ToStringIP();
+
+    std::lock_guard<std::mutex> lock(cs_httpRateLimit);
+    if (mapHttpRateBuckets.size() > 4096) {
+        for (auto it = mapHttpRateBuckets.begin(); it != mapHttpRateBuckets.end();) {
+            if (nowMs - it->second.lastRefillMs > 60000)
+                it = mapHttpRateBuckets.erase(it);
+            else
+                ++it;
+        }
+        if (mapHttpRateBuckets.size() > 4096)
+            mapHttpRateBuckets.clear();
+    }
+
+    auto it = mapHttpRateBuckets.find(key);
+    if (it == mapHttpRateBuckets.end()) {
+        HTTPRateBucket bucket;
+        bucket.tokens = static_cast<double>(burst - 1);
+        bucket.lastRefillMs = nowMs;
+        mapHttpRateBuckets.emplace(key, bucket);
+        return true;
+    }
+
+    HTTPRateBucket& bucket = it->second;
+    int64_t elapsedMs = std::max<int64_t>(0, nowMs - bucket.lastRefillMs);
+    if (elapsedMs > 0) {
+        bucket.tokens = std::min<double>(static_cast<double>(burst),
+                                         bucket.tokens + (static_cast<double>(elapsedMs) / 1000.0) * static_cast<double>(ratePerSec));
+        bucket.lastRefillMs = nowMs;
+    }
+
+    if (bucket.tokens >= 1.0) {
+        bucket.tokens -= 1.0;
+        return true;
+    }
+    return false;
+}
+
 /** Initialize ACL list for HTTP server */
 static bool InitHTTPAllowList()
 {
@@ -219,8 +278,14 @@ static bool InitHTTPAllowList()
         }
     }
     std::string strAllowed;
-    for (const CSubNet& subnet : rpc_allow_subnets)
+    bool fNonLocalRpcAllowed = false;
+    for (const CSubNet& subnet : rpc_allow_subnets) {
         strAllowed += subnet.ToString() + " ";
+        if (strAllowed.find("0.0.0.0/0") != std::string::npos || strAllowed.find("::/0") != std::string::npos)
+            fNonLocalRpcAllowed = true;
+    }
+    if (fNonLocalRpcAllowed)
+        LogPrintf("SECURITY WARNING: -rpcallowip exposes RPC broadly. Never expose staking/wallet RPC directly to the public internet; isolate public broadcast nodes.\n");
     LogPrint("http", "Allowing HTTP connections from: %s\n", strAllowed);
     return true;
 }
@@ -255,8 +320,17 @@ static void http_request_cb(struct evhttp_request* req, void* arg)
              RequestMethodString(hreq->GetRequestMethod()), hreq->GetURI(), hreq->GetPeer().ToString());
 
     // Early address-based allow check
-    if (!ClientAllowed(hreq->GetPeer())) {
+    CService peer = hreq->GetPeer();
+    if (!ClientAllowed(peer)) {
         hreq->WriteReply(HTTP_FORBIDDEN);
+        return;
+    }
+
+    // Per-IP RPC rate limiting to protect non-local endpoints from flooding
+    if (!HTTPRateLimitAllowed(peer)) {
+        LogPrint("http", "RPC rate limit exceeded from %s\n", peer.ToString());
+        hreq->WriteHeader("Retry-After", "1");
+        hreq->WriteReply(429, "Too Many Requests: RPC rate limit exceeded");
         return;
     }
 

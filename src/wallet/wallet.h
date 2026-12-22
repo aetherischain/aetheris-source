@@ -56,6 +56,11 @@ static const bool DEFAULT_SPEND_ZEROCONF_CHANGE = true;
 static const bool DEFAULT_WALLET_REJECT_LONG_CHAINS = false;
 //! -txconfirmtarget default
 static const unsigned int DEFAULT_TX_CONFIRM_TARGET = 6;
+//! Default consolidation / large-transaction policy thresholds
+static const unsigned int DEFAULT_CONSOLIDATE_MAX_BYTES = 85000;
+static const unsigned int DEFAULT_TX_WARN_BYTES = 75000;
+static const int DEFAULT_CONSOLIDATE_MAX_INPUTS = 450;
+static const CAmount DEFAULT_LARGE_TX_THRESHOLD = 1000 * COIN;
 
 static const bool DEFAULT_WALLETBROADCAST = true;
 
@@ -544,6 +549,37 @@ private:
 };
 
 
+struct UTXOConsolidationOptions
+{
+    CAmount maxInputValue;
+    int minConfirmations;
+    unsigned int maxBatchBytes;
+    int maxInputsPerTx;
+    CAmount maxFeeRatePerKb;
+    std::string strTargetAddr;
+    bool dryRun;
+    bool includeSelectedOnly;
+
+    UTXOConsolidationOptions()
+        : maxInputValue(0),
+          minConfirmations(1),
+          maxBatchBytes(DEFAULT_CONSOLIDATE_MAX_BYTES),
+          maxInputsPerTx(DEFAULT_CONSOLIDATE_MAX_INPUTS),
+          maxFeeRatePerKb(0),
+          dryRun(false),
+          includeSelectedOnly(false) {}
+};
+
+struct UTXOBatchResult
+{
+    uint256 txid;
+    unsigned int nInputs;
+    unsigned int nBytes;
+    CAmount nTotalIn;
+    CAmount nFee;
+    CAmount nNetOut;
+};
+
 /** 
  * A CWallet is an extension of a keystore, which also maintains a set of transactions and balances,
  * and provides the ability to create new transactions.
@@ -799,6 +835,14 @@ public:
      * floating relay fee and user set minimum transaction fee
      */
     static CAmount GetRequiredFee(unsigned int nTxBytes);
+    static CAmount GetMinimumFee(unsigned int nTxBytes, unsigned int nConfirmTarget, const CTxMemPool& pool);
+    static bool IsNearStandardSizeLimit(unsigned int nTxBytes);
+    static CAmount GetLargeTxThreshold();
+
+    bool ConsolidateUTXOs(const UTXOConsolidationOptions& opts, std::vector<UTXOBatchResult>& batchesRet, std::string& strFailReason, const CCoinControl* coinControl = NULL);
+    bool SendBatchToAddress(const CTxDestination& dest, CAmount nTotalAmount, bool fSubtractFeeFromAmount, unsigned int maxBatchBytes, CAmount maxChunkAmount, bool dryRun, std::vector<UTXOBatchResult>& batchesRet, std::string& strFailReason, const CCoinControl* coinControl = NULL);
+    bool SafeAbandonTransaction(const uint256& hashTx, std::string& strReason);
+    int RebroadcastTransaction(const uint256& hashTx, std::string& strReason);
 
     bool NewKeyPool();
     bool TopUpKeyPool(unsigned int kpSize = 0);

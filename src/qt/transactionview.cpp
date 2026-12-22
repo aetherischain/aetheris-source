@@ -28,6 +28,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMessageBox>
 #include <QPoint>
 #include <QScrollBar>
 #include <QSignalMapper>
@@ -37,7 +38,7 @@
 
 TransactionView::TransactionView(const PlatformStyle *platformStyle, QWidget *parent) :
     QWidget(parent), model(0), transactionProxyModel(0),
-    transactionView(0), abandonAction(0), columnResizingFixer(0)
+    transactionView(0), abandonAction(0), rebroadcastAction(0), columnResizingFixer(0)
 {
     // Build filter row
     setContentsMargins(0,0,0,0);
@@ -138,6 +139,7 @@ TransactionView::TransactionView(const PlatformStyle *platformStyle, QWidget *pa
 
     // Actions
     abandonAction = new QAction(tr("Abandon transaction"), this);
+    rebroadcastAction = new QAction(tr("Re-broadcast to peers"), this);
     QAction *copyAddressAction = new QAction(tr("Copy address"), this);
     QAction *copyLabelAction = new QAction(tr("Copy label"), this);
     QAction *copyAmountAction = new QAction(tr("Copy amount"), this);
@@ -156,6 +158,7 @@ TransactionView::TransactionView(const PlatformStyle *platformStyle, QWidget *pa
     contextMenu->addAction(copyTxPlainText);
     contextMenu->addAction(showDetailsAction);
     contextMenu->addSeparator();
+    contextMenu->addAction(rebroadcastAction);
     contextMenu->addAction(abandonAction);
     contextMenu->addAction(editLabelAction);
 
@@ -174,6 +177,7 @@ TransactionView::TransactionView(const PlatformStyle *platformStyle, QWidget *pa
     connect(view, SIGNAL(customContextMenuRequested(QPoint)), this, SLOT(contextualMenu(QPoint)));
 
     connect(abandonAction, SIGNAL(triggered()), this, SLOT(abandonTx()));
+    connect(rebroadcastAction, SIGNAL(triggered()), this, SLOT(rebroadcastTx()));
     connect(copyAddressAction, SIGNAL(triggered()), this, SLOT(copyAddress()));
     connect(copyLabelAction, SIGNAL(triggered()), this, SLOT(copyLabel()));
     connect(copyAmountAction, SIGNAL(triggered()), this, SLOT(copyAmount()));
@@ -372,6 +376,8 @@ void TransactionView::contextualMenu(const QPoint &point)
     uint256 hash;
     hash.SetHex(selection.at(0).data(TransactionTableModel::TxHashRole).toString().toStdString());
     abandonAction->setEnabled(model->transactionCanBeAbandoned(hash));
+    bool fConfirmed = selection.at(0).data(TransactionTableModel::ConfirmedRole).toBool();
+    rebroadcastAction->setEnabled(!fConfirmed);
 
     if(index.isValid())
     {
@@ -384,17 +390,51 @@ void TransactionView::abandonTx()
     if(!transactionView || !transactionView->selectionModel())
         return;
     QModelIndexList selection = transactionView->selectionModel()->selectedRows(0);
+    if (selection.isEmpty())
+        return;
 
     // get the hash from the TxHashRole (QVariant / QString)
     uint256 hash;
     QString hashQStr = selection.at(0).data(TransactionTableModel::TxHashRole).toString();
     hash.SetHex(hashQStr.toStdString());
 
-    // Abandon the wallet transaction over the walletModel
-    model->abandonTransaction(hash);
+    if (QMessageBox::question(this, tr("Confirm Abandon Transaction"),
+            tr("Abandoning unlocks inputs only after confirming the transaction is absent from blocks and local mempool.\n\nTxID: %1\n\nContinue?").arg(hashQStr),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+        return;
+    }
+
+    QString errMsg;
+    if (!model->safeAbandonTransaction(hash, errMsg)) {
+        QMessageBox::warning(this, tr("Cannot Abandon Transaction"), errMsg);
+        return;
+    }
 
     // Update the table
     model->getTransactionTableModel()->updateTransaction(hashQStr, CT_UPDATED, false);
+}
+
+void TransactionView::rebroadcastTx()
+{
+    if(!transactionView || !transactionView->selectionModel())
+        return;
+    QModelIndexList selection = transactionView->selectionModel()->selectedRows(0);
+    if (selection.isEmpty())
+        return;
+
+    uint256 hash;
+    QString hashQStr = selection.at(0).data(TransactionTableModel::TxHashRole).toString();
+    hash.SetHex(hashQStr.toStdString());
+
+    QString errMsg;
+    int nPeers = model->rebroadcastTransaction(hash, errMsg);
+    if (nPeers < 0) {
+        QMessageBox::warning(this, tr("Re-broadcast Failed"), errMsg);
+        return;
+    }
+
+    QMessageBox::information(this, tr("Transaction Re-broadcasted"),
+        tr("Transaction %1 queued for relay to %2 connected peer(s).").arg(hashQStr).arg(nPeers));
 }
 
 void TransactionView::copyAddress()

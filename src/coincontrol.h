@@ -5,7 +5,10 @@
 #ifndef BITCOIN_COINCONTROL_H
 #define BITCOIN_COINCONTROL_H
 
+#include "amount.h"
 #include "primitives/transaction.h"
+#include "pubkey.h"
+#include "script/standard.h"
 
 /** Coin Control Features. */
 class CCoinControl

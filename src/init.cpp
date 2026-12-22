@@ -474,6 +474,10 @@ std::string HelpMessage(HelpMessageMode mode)
     strUsage += HelpMessageOpt("-rpcport=<port>", strprintf(_("Listen for JSON-RPC connections on <port> (default: %u or testnet: %u)"), BaseParams(CBaseChainParams::MAIN).RPCPort(), BaseParams(CBaseChainParams::TESTNET).RPCPort()));
     strUsage += HelpMessageOpt("-rpcallowip=<ip>", _("Allow JSON-RPC connections from specified source. Valid for <ip> are a single IP (e.g. 1.2.3.4), a network/netmask (e.g. 1.2.3.4/255.255.255.0) or a network/CIDR (e.g. 1.2.3.4/24). This option can be specified multiple times"));
     strUsage += HelpMessageOpt("-rpcthreads=<n>", strprintf(_("Set the number of threads to service RPC calls (default: %d)"), DEFAULT_HTTP_THREADS));
+    strUsage += HelpMessageOpt("-rpcratelimit=<n>", strprintf(_("Maximum HTTP RPC requests per second per non-local IP (0 = unlimited, default: %d)"), DEFAULT_HTTP_RATELIMIT));
+    strUsage += HelpMessageOpt("-rpcratelimitburst=<n>", strprintf(_("Burst size for per-IP HTTP RPC rate limiting (default: %d)"), DEFAULT_HTTP_RATELIMIT_BURST));
+    strUsage += HelpMessageOpt("-rpcratelimitlocal=<n>", _("Apply -rpcratelimit to localhost/loopback connections as well (default: 0)"));
+    strUsage += HelpMessageOpt("-maxtxinvpermin=<n>", strprintf(_("Maximum TX inventory/tx messages per minute accepted per non-whitelisted peer (0 = unlimited, default: %u)"), DEFAULT_MAX_TX_INV_PER_MIN));
     if (showDebug) {
         strUsage += HelpMessageOpt("-rpcworkqueue=<n>", strprintf("Set the depth of the work queue to service RPC calls (default: %d)", DEFAULT_HTTP_WORKQUEUE));
         strUsage += HelpMessageOpt("-rpcservertimeout=<n>", strprintf("Timeout during HTTP requests (default: %d)", DEFAULT_HTTP_SERVER_TIMEOUT));
@@ -1104,6 +1108,14 @@ bool AppInit2(Config& config, boost::thread_group& threadGroup, CScheduler& sche
      */
     if (fServer)
     {
+        if (mapMultiArgs.count("-rpcallowip")) {
+            for (const std::string& strAllow : mapMultiArgs["-rpcallowip"]) {
+                if (strAllow == "0.0.0.0/0" || strAllow == "::/0" || strAllow == "*") {
+                    InitWarning(_("Security warning: -rpcallowip permits wildcard RPC connections. Never expose a staking/wallet RPC directly to the internet; isolate staking nodes from public broadcast nodes."));
+                    break;
+                }
+            }
+        }
         uiInterface.InitMessage.connect(SetRPCWarmupStatus);
         if (!AppInitServers(threadGroup))
             return InitError(_("Unable to start HTTP server. See debug log for details."));

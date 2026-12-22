@@ -7,6 +7,7 @@
 #define BITCOIN_CONSENSUS_PARAMS_H
 
 #include <uint256.h>
+#include <limits>
 #include <map>
 #include <string>
 
@@ -75,6 +76,11 @@ struct Params {
     int nLastPOWBlock;
     int nStakeTimestampMask;
     int nCoinbaseMaturity;
+    /** Optional future v4 hard-fork activation height (MAX_INT until scheduled) */
+    int nV4ForkHeight;
+    int nV4CoinbaseMaturity;
+    uint32_t nV4ForkId;
+    bool IsV4ForkActive(int nHeight) const { return nHeight >= nV4ForkHeight; }
     uint256 nMinimumChainWork;
 };
 } // namespace Consensus

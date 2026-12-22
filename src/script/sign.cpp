@@ -56,22 +56,41 @@ static bool SignN(const vector<valtype>& multisigdata, const BaseSignatureCreato
     return nSigned==nRequired;
 }
 
+bool MatchTimelockPrefix(const CScript& scriptIn, CScript& trailingScriptOut)
+{
+    CScript::const_iterator pc = scriptIn.begin();
+    opcodetype op1, op2, op3;
+    std::vector<unsigned char> vch;
+    if (!scriptIn.GetOp(pc, op1, vch))
+        return false;
+    if (op1 > OP_16)
+        return false;
+    if (!scriptIn.GetOp(pc, op2) || op2 != OP_CHECKLOCKTIMEVERIFY)
+        return false;
+    if (!scriptIn.GetOp(pc, op3) || op3 != OP_DROP)
+        return false;
+    trailingScriptOut = CScript(pc, scriptIn.end());
+    return !trailingScriptOut.empty();
+}
+
 /**
- * Sign scriptPubKey using signature made with creator.
- * Signatures are returned in scriptSigRet (or returns false if scriptPubKey can't be signed),
- * unless whichTypeRet is TX_SCRIPTHASH, in which case scriptSigRet is the redemption script.
- * Returns false if scriptPubKey could not be completely satisfied.
+ * Sign scriptToSolve using signature made with creator against scriptCodeForSig.
+ * Separating scriptToSolve and scriptCodeForSig allows P2SH scripts wrapped with
+ * OP_CHECKLOCKTIMEVERIFY prefixes to sign the full redeemScript hash cleanly.
  */
-static bool SignStep(const BaseSignatureCreator& creator, const CScript& scriptPubKey,
-                     std::vector<valtype>& ret, txnouttype& whichTypeRet)
+static bool SignSolvedScript(const BaseSignatureCreator& creator, const CScript& scriptCodeForSig, const CScript& scriptToSolve,
+                             std::vector<valtype>& ret, txnouttype& whichTypeRet)
 {
     CScript scriptRet;
-    uint160 h160;
     ret.clear();
 
     vector<valtype> vSolutions;
-    if (!Solver(scriptPubKey, whichTypeRet, vSolutions))
+    if (!Solver(scriptToSolve, whichTypeRet, vSolutions)) {
+        CScript trailingScript;
+        if (MatchTimelockPrefix(scriptToSolve, trailingScript))
+            return SignSolvedScript(creator, scriptCodeForSig, trailingScript, ret, whichTypeRet);
         return false;
+    }
 
     CKeyID keyID;
     switch (whichTypeRet)
@@ -81,10 +100,10 @@ static bool SignStep(const BaseSignatureCreator& creator, const CScript& scriptP
         return false;
     case TX_PUBKEY:
         keyID = CPubKey(vSolutions[0]).GetID();
-        return Sign1(keyID, creator, scriptPubKey, ret);
+        return Sign1(keyID, creator, scriptCodeForSig, ret);
     case TX_PUBKEYHASH:
         keyID = CKeyID(uint160(vSolutions[0]));
-        if (!Sign1(keyID, creator, scriptPubKey, ret))
+        if (!Sign1(keyID, creator, scriptCodeForSig, ret))
             return false;
         else
         {
@@ -102,11 +121,17 @@ static bool SignStep(const BaseSignatureCreator& creator, const CScript& scriptP
 
     case TX_MULTISIG:
         ret.push_back(valtype()); // workaround CHECKMULTISIG bug
-        return (SignN(vSolutions, creator, scriptPubKey, ret));
+        return (SignN(vSolutions, creator, scriptCodeForSig, ret));
 
     default:
         return false;
     }
+}
+
+static bool SignStep(const BaseSignatureCreator& creator, const CScript& scriptPubKey,
+                     std::vector<valtype>& ret, txnouttype& whichTypeRet)
+{
+    return SignSolvedScript(creator, scriptPubKey, scriptPubKey, ret, whichTypeRet);
 }
 
 static CScript PushAll(const vector<valtype>& values)

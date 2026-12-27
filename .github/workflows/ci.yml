@@ -1,0 +1,89 @@
+name: Build Aetheris Core (Linux)
+
+on:
+  push:
+    branches: [main, 'v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-linux:
+    name: Build aetherisd & CLI (Ubuntu 22.04)
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            libtool \
+            autotools-dev \
+            automake \
+            pkg-config \
+            bsdmainutils \
+            curl \
+            ca-certificates \
+            bzip2 \
+            xz-utils \
+            patch \
+            python3
+
+      - name: Cache depends
+        uses: actions/cache@v4
+        with:
+          path: |
+            depends/built
+            depends/sources
+          key: depends-linux-${{ runner.os }}-${{ hashFiles('depends/packages/**', 'depends/patches/**', 'depends/Makefile') }}
+          restore-keys: |
+            depends-linux-${{ runner.os }}-
+
+      - name: Normalize script permissions
+        run: |
+          find . -type f \( \
+            -name '*.sh' -o \
+            -name 'autogen.sh' -o \
+            -name 'config.guess' -o \
+            -name 'config.sub' -o \
+            -name 'gen_id' -o \
+            -name 'install-sh' -o \
+            -name 'missing' -o \
+            -name 'compile' -o \
+            -name 'depcomp' -o \
+            -name 'ltmain.sh' \
+          \) -exec chmod +x {} +
+
+      - name: Build dependencies (depends)
+        run: |
+          HOST="$(./depends/config.guess)"
+          echo "DEPENDS_HOST=${HOST}" >> "$GITHUB_ENV"
+          make -C depends -j"$(nproc)" HOST="$HOST" NO_QT=1 NO_UPNP=1
+
+      - name: Configure and build Aetheris Core
+        run: |
+          ./autogen.sh
+          CONFIG_SITE="$PWD/depends/${DEPENDS_HOST}/share/config.site" ./configure \
+            --disable-tests \
+            --disable-bench \
+            --without-gui \
+            --without-miniupnpc
+          make -j"$(nproc)"
+
+      - name: Verify built binaries
+        run: |
+          ls -lh src/aetherisd src/aetheris-cli src/aetheris-tx
+          ./src/aetherisd --version
+          ./src/aetheris-cli --version
+          ./src/aetheris-tx --help | head -n 5

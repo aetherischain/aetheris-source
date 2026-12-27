@@ -50,6 +50,21 @@ jobs:
           restore-keys: |
             depends-linux-${{ runner.os }}-
 
+      - name: Normalize script permissions
+        run: |
+          find . -type f \( \
+            -name '*.sh' -o \
+            -name 'autogen.sh' -o \
+            -name 'config.guess' -o \
+            -name 'config.sub' -o \
+            -name 'gen_id' -o \
+            -name 'install-sh' -o \
+            -name 'missing' -o \
+            -name 'compile' -o \
+            -name 'depcomp' -o \
+            -name 'ltmain.sh' \
+          \) -exec chmod +x {} +
+
       - name: Build dependencies (depends)
         run: |
           HOST="$(./depends/config.guess)"
@@ -58,7 +73,6 @@ jobs:
 
       - name: Configure and build Aetheris Core
         run: |
-          chmod +x autogen.sh
           ./autogen.sh
           CONFIG_SITE="$PWD/depends/${DEPENDS_HOST}/share/config.site" ./configure \
             --disable-tests \
